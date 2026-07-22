@@ -518,6 +518,41 @@ pulling in the WiX toolchain as a new build-time dependency.
   this class of conflict versus older schedules, and a deeper fix (custom sequencing) would be
   over-engineering for what this project needs.
 
+## Known issues / backlog (round 8 — Logs viewer, not started)
+
+17. **Not started**: Logs viewer (`tray/src/logs_window.rs`) only populates its textboxes once, in
+    `show()`, which only runs when the user clicks the "Logs" tray menu item (`main.rs`). If the
+    window is left open and a new lock/unlock event gets logged, nothing appears until the user
+    closes and reopens it (or clicks "Logs" again while it's still open). Needs a real live-tail:
+    - Don't just call `show()` (full re-read + `set_text`) on every `OnTimerTick` — that redraws
+      the whole textbox every ~300ms regardless of whether the file changed, which is both wasted
+      I/O and causes visible flicker/scrollbar jumps even when nothing new was written.
+    - Instead, only re-read when there's an actual update: track the last-seen file identity per
+      tab (e.g. path + size/mtime, or just byte length already read) in `LogsWindow`, and compare
+      it on each tick — only when it differs (and only while `window.get_visible()` is true, no
+      point tailing a hidden window) do the re-read + append. A dirty-flag/last-state comparison
+      like `menu.rs`'s `ProfileSignature` (round 5, issue 5) is the right model — that one exists
+      specifically to solve the same "don't rebuild UI on every identical tick" problem for the
+      Profile submenu.
+    - Should append only the new tail, not re-set the whole textbox each time — a full
+      `set_text` also resets scroll position, so if the user scrolled up to read older lines this
+      would yank them back down on every refresh. Ideally auto-scroll only if they were already at
+      the bottom (standard `tail -f` UX), otherwise leave their scroll position alone.
+18. **Not started**: add a "Clear" button to the Logs viewer (per tab, or one button acting on
+    whichever tab is active). Needs a bit of design before implementing, not just a button wired
+    to `File::write("")`:
+    - The **Tray** tab's log (`%LOCALAPPDATA%\LockWatcher\Logs\tray.*`) is owned by the tray
+      process itself, so truncating it directly from the UI thread is straightforward — but it's
+      actively held open by `tracing_appender`'s non-blocking writer (`common/src/logging.rs`), so
+      truncating the file out from under that writer needs checking (does it reopen/reseek, or
+      does truncating just leave the next write appending at the old offset into a hole).
+    - The **Service** tab's log (`%ProgramData%\LockWatcher\Logs\service.*`) is written by the
+      service process. The tray may not have write access to that directory/file depending on its
+      ACLs (SYSTEM-writable, admin-readable per the Logging section above) — clearing it likely
+      needs a new IPC command (e.g. `CLEAR_LOG`) so the service truncates its own log file itself,
+      same reasoning as why scheme enumeration and audit-policy checks already go through IPC
+      instead of the tray touching them directly.
+
 ## Build phases
 
 1. `common`: config (serde+toml — service-owned `config.toml` for mode/scheme state, per-user path
