@@ -1,0 +1,30 @@
+[package]
+name = "lockwatcher-tray"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lockwatcher-tray"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-manifest = "1.5"
+
+[dependencies]
+lockwatcher-common = { path = "../common" }
+tray-icon = "0.24"
+muda = "0.19"
+native-windows-gui = { version = "1.0", default-features = false, features = ["message-window", "textbox", "animation-timer", "combobox", "flexbox", "frame", "tabs"] }
+anyhow = "1"
+tracing = "0.1"
+winreg = "0.56"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]

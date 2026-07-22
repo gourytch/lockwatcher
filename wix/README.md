@@ -1,0 +1,49 @@
+# Building the installer
+
+One-time setup:
+
+```
+cargo install cargo-wix
+```
+
+`cargo-wix` drives the (legacy) WiX Toolset v3 compiler/linker (`candle.exe`/`light.exe`), which
+is a separate download — it is not a cargo crate. Get it either of these ways:
+
+- Chocolatey (needs an elevated shell): `choco install wixtoolset -y`
+- Or, with no install/no admin rights needed, grab the portable binaries zip and point
+  `--bin-path` at wherever you unzipped it:
+  <https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip>
+
+WiX Toolset v4+ (the `wix` dotnet tool) is not used here: as of v6 it requires accepting
+FireGiant's paid "Open Source Maintenance Fee" EULA, and `cargo-wix` 0.3.9 only drives the
+legacy `candle.exe`/`light.exe` pair anyway.
+
+## Build
+
+From the repository root, after `cargo build --release`:
+
+```
+cargo wix -p lockwatcher-svc --no-build --bin-path <path-to-wix-bin> \
+    --target-bin-dir target/release -I wix/main.wxs \
+    -n LockWatcher -o target/wix/LockWatcher.msi
+```
+
+`-p lockwatcher-svc` only selects which package's `Cargo.toml` supplies the version number —
+`wix/main.wxs` itself packages both binaries (`lockwatcher-svc.exe` and `lockwatcher-tray.exe`)
+into the one MSI. Drop `--no-build --bin-path`/adjust as needed if you'd rather let `cargo wix`
+invoke `cargo build --release` itself and resolve WiX from the `WIX` environment variable/`PATH`.
+
+## What the installer does
+
+See the `TASK.md` "Phase 5" section for the full requirements this satisfies. In short:
+installs both binaries under a configurable `C:\Program Files\LockWatcher` (default), registers
+`LockWatcher` as an auto-start `LocalSystem` service natively (no `--install` shell-out),
+records `InstallLocation`/`Version` under `HKLM\Software\LockWatcher`, and is safe to run again
+over an existing install (stops the service, replaces files, restarts it) via WiX's
+`MajorUpgrade`. Uninstalling removes the service, files, and that registry key, but leaves
+`%ProgramData%\LockWatcher` (runtime config/logs) and `%LOCALAPPDATA%\LockWatcher` (per-user tray
+state) in place, matching how most Windows apps treat user data.
+
+**Installing the MSI itself (`msiexec /i` or double-click) requires admin elevation** and will
+register a real Windows service and registry keys on the machine it's run on — build and inspect
+it freely, but confirm with whoever's running it before actually installing.

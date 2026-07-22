@@ -1,0 +1,348 @@
+mod eventwatch;
+mod install;
+mod pipe_server;
+mod runtime;
+
+use std::ffi::OsString;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use lockwatcher_common::eventlog_source::{EventLogSource, Severity};
+use lockwatcher_common::power;
+use lockwatcher_common::service_config::ServiceConfig;
+use runtime::{apply_desired_scheme, RuntimeState};
+use windows_service::service::{
+    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState as WinServiceState,
+    ServiceType,
+};
+use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::{define_windows_service, service_dispatcher};
+
+const SERVICE_NAME: &str = "LockWatcher";
+const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+
+define_windows_service!(ffi_service_main, service_main);
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    match args.get(1).map(String::as_str) {
+        Some("--install") => return install::install(),
+        Some("--uninstall") => return install::uninstall(),
+        Some("--console") => return run_console(),
+        Some("--pipe-test") => return run_pipe_test(&args[2..]),
+        _ => {}
+    }
+
+    service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
+    Ok(())
+}
+
+fn run_console() -> anyhow::Result<()> {
+    let dir = lockwatcher_common::paths::service_log_dir();
+    let _guard = lockwatcher_common::logging::init(&dir, "service", true)?;
+    tracing::info!("--- start (console mode) ---");
+    check_audit_policy(None);
+
+    let state = Arc::new(Mutex::new(build_runtime_state()?));
+    spawn_pipe_server(Arc::clone(&state));
+
+    let (_subscription, rx) = subscribe_with_retry();
+    loop {
+        match rx.recv() {
+            Ok(evt) => handle_event(&state, evt),
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// A dead Security-log subscription would otherwise take the whole process down with it,
+/// silently killing the pipe server (and therefore the tray's Configure dialog) along with it.
+/// Retry indefinitely instead — in the real deployment (running as SYSTEM) this should always
+/// succeed on the first try; this only matters if the subscription is ever transiently
+/// unavailable (e.g. right at boot, before the eventlog service itself is fully up).
+fn subscribe_with_retry() -> (eventwatch::Subscription, mpsc::Receiver<eventwatch::WatcherEvent>) {
+    loop {
+        match eventwatch::subscribe() {
+            Ok(pair) => {
+                tracing::info!("subscribed to Security log event IDs 4800-4803");
+                return pair;
+            }
+            Err(e) => {
+                tracing::error!("event subscription failed, retrying in 5s: {e:#}");
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+/// Throwaway debug client: `lockwatcher-svc.exe --pipe-test "GET_STATE"` — sends one line to a
+/// running instance's pipe and prints the raw response. Not part of the shipped UX; exists so the
+/// protocol can be exercised without the tray.
+fn run_pipe_test(rest: &[String]) -> anyhow::Result<()> {
+    let line = rest.join(" ");
+    let request = lockwatcher_common::ipc::IpcRequest::decode(&line)?;
+    let response = lockwatcher_common::ipc::send_request(&request)?;
+    println!("{}", response.encode());
+    Ok(())
+}
+
+fn spawn_pipe_server(state: Arc<Mutex<RuntimeState>>) {
+    std::thread::spawn(move || {
+        if let Err(e) = pipe_server::serve(state) {
+            tracing::error!("pipe server exited: {e:#}");
+        }
+    });
+}
+
+fn check_audit_policy(event_source: Option<&EventLogSource>) {
+    match lockwatcher_common::audit::is_other_logon_logoff_auditing_enabled() {
+        Ok(true) => tracing::info!("audit policy check: \"Other Logon/Logoff Events\" is enabled"),
+        Ok(false) => {
+            let msg = "audit policy \"Other Logon/Logoff Events\" is NOT enabled — \
+                       events 4800-4803 will never be logged, so LockWatcher will never react. \
+                       Enable it via gpedit.msc or the tray Configure dialog's Check && Fix button.";
+            tracing::warn!("{msg}");
+            if let Some(src) = event_source {
+                src.report(Severity::Warning, 5, msg);
+            }
+        }
+        Err(e) => tracing::warn!("could not query audit policy: {e:#}"),
+    }
+}
+
+/// Resolves (and, on a first run, persists) the working/locked schemes and mode. Scheme GUIDs in
+/// `config.toml` win once present; "Balanced"/"Power saver" name-matching is only the bootstrap
+/// default for a brand-new install, exactly like the original script's fail-fast behavior.
+fn build_runtime_state() -> anyhow::Result<RuntimeState> {
+    let config_path = lockwatcher_common::paths::service_config_path();
+    let config = ServiceConfig::load(&config_path);
+    let all_schemes = power::enumerate_schemes()?;
+
+    let working = resolve_scheme(
+        &all_schemes,
+        config.working_scheme_guid.as_deref(),
+        lockwatcher_common::BALANCED_NAME_MATCH,
+    )
+    .ok_or_else(|| anyhow::anyhow!("Balanced scheme not found"))?;
+
+    let locked = resolve_scheme(
+        &all_schemes,
+        config.locked_scheme_guid.as_deref(),
+        lockwatcher_common::POWER_SAVER_NAME_MATCH,
+    )
+    .ok_or_else(|| anyhow::anyhow!("Power saver scheme not found"))?;
+
+    // The pinned scheme is remembered independently of the automatic/manual flag (so toggling
+    // "Automatic profile switching" off in the Configure dialog without picking a new scheme from
+    // the Profile submenu re-pins whatever was last pinned) — it's simply ignored for switching
+    // purposes while `automatic` is true.
+    let mut automatic = config.automatic;
+    let pinned = config
+        .pinned_scheme_guid
+        .as_deref()
+        .and_then(|g| power::guid_from_string(g).ok())
+        .and_then(|guid| power::find_scheme_by_guid(&all_schemes, &guid));
+    if !automatic && pinned.is_none() {
+        tracing::warn!(
+            "previously pinned power scheme is no longer installed; falling back to Automatic mode"
+        );
+        automatic = true;
+    }
+
+    tracing::info!(
+        "resolved power schemes: Working = {} ({:?}), Locked = {} ({:?}), mode = {}",
+        working.name,
+        working.guid,
+        locked.name,
+        locked.guid,
+        if automatic { "Automatic" } else { "Manual" }
+    );
+
+    let state = RuntimeState {
+        automatic,
+        working,
+        locked,
+        pinned,
+        all_schemes,
+        currently_locked: false,
+        config_path,
+    };
+    state.persist();
+    Ok(state)
+}
+
+fn resolve_scheme(
+    all_schemes: &[power::PowerScheme],
+    configured_guid: Option<&str>,
+    fallback_name_match: &str,
+) -> Option<power::PowerScheme> {
+    configured_guid
+        .and_then(|g| power::guid_from_string(g).ok())
+        .and_then(|guid| power::find_scheme_by_guid(all_schemes, &guid))
+        .or_else(|| power::find_scheme_by_name(all_schemes, fallback_name_match))
+}
+
+fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent) {
+    let ts = evt.time_created.as_deref().unwrap_or("unknown time");
+
+    let (description, now_locked) = match evt.event_id {
+        lockwatcher_common::EVT_LOCKED => ("4800: workstation locked", true),
+        lockwatcher_common::EVT_UNLOCKED => ("4801: workstation unlocked", false),
+        lockwatcher_common::EVT_SCREENSAVER_ON => ("4802: screen saver invoked", true),
+        lockwatcher_common::EVT_SCREENSAVER_OFF => ("4803: screen saver dismissed", false),
+        other => {
+            tracing::warn!("unexpected event id {other}, ignoring");
+            return;
+        }
+    };
+
+    let mut guard = state.lock().unwrap();
+    guard.currently_locked = now_locked;
+
+    if guard.automatic {
+        tracing::info!("[{ts}] {description} -> switching (Automatic mode)");
+        apply_desired_scheme(&guard);
+    } else {
+        let pinned_name = guard
+            .pinned
+            .as_ref()
+            .map(|s| s.name.as_str())
+            .unwrap_or("(none)");
+        tracing::info!("[{ts}] {description} -> ignored (Manual mode, pinned to {pinned_name})");
+    }
+}
+
+fn service_main(_arguments: Vec<OsString>) {
+    if let Err(e) = run_service() {
+        // Nowhere left to report this — logging may not be initialized yet.
+        let _ = std::fs::write(
+            lockwatcher_common::paths::service_log_dir().join("startup_error.log"),
+            format!("{e:#}"),
+        );
+    }
+}
+
+fn run_service() -> anyhow::Result<()> {
+    let dir = lockwatcher_common::paths::service_log_dir();
+    let _guard = lockwatcher_common::logging::init(&dir, "service", false)?;
+    tracing::info!("--- service start ---");
+
+    let event_source = EventLogSource::open(lockwatcher_common::EVENT_SOURCE_NAME).ok();
+    if let Some(src) = &event_source {
+        src.report(Severity::Info, 1, "LockWatcher service starting");
+    }
+    check_audit_policy(event_source.as_ref());
+
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+    let event_handler = move |control_event| -> ServiceControlHandlerResult {
+        match control_event {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = stop_tx.send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    };
+
+    let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
+
+    let set_status =
+        |state: WinServiceState, accept: ServiceControlAccept, exit_code: ServiceExitCode| {
+            let _ = status_handle.set_service_status(windows_service::service::ServiceStatus {
+                service_type: SERVICE_TYPE,
+                current_state: state,
+                controls_accepted: accept,
+                exit_code,
+                checkpoint: 0,
+                wait_hint: Duration::default(),
+                process_id: None,
+            });
+        };
+
+    set_status(
+        WinServiceState::StartPending,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+    );
+
+    let state = match build_runtime_state() {
+        Ok(s) => Arc::new(Mutex::new(s)),
+        Err(e) => {
+            tracing::error!("initialization failed: {e:#}");
+            if let Some(src) = &event_source {
+                src.report(
+                    Severity::Error,
+                    2,
+                    &format!("LockWatcher initialization failed: {e:#}"),
+                );
+            }
+            set_status(
+                WinServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::ServiceSpecific(1),
+            );
+            return Ok(());
+        }
+    };
+
+    spawn_pipe_server(Arc::clone(&state));
+
+    let (_subscription, rx) = loop {
+        if stop_rx.try_recv().is_ok() {
+            set_status(
+                WinServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::Win32(0),
+            );
+            return Ok(());
+        }
+        match eventwatch::subscribe() {
+            Ok(pair) => break pair,
+            Err(e) => {
+                tracing::error!("event subscription failed, retrying in 5s: {e:#}");
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    };
+    tracing::info!("subscribed to Security log event IDs 4800-4803");
+    if let Some(src) = &event_source {
+        src.report(
+            Severity::Info,
+            3,
+            "LockWatcher service started and watching for lock/unlock events",
+        );
+    }
+
+    set_status(
+        WinServiceState::Running,
+        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ServiceExitCode::Win32(0),
+    );
+
+    loop {
+        if stop_rx.try_recv().is_ok() {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(evt) => handle_event(&state, evt),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    tracing::info!("--- service stop ---");
+    if let Some(src) = &event_source {
+        src.report(Severity::Info, 4, "LockWatcher service stopping");
+    }
+    set_status(
+        WinServiceState::Stopped,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+    );
+
+    Ok(())
+}

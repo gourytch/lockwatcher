@@ -1,0 +1,169 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  LockWatcher installer (Phase 5, see TASK.md). Built with `cargo wix build` against a plain
+  WiX Toolset v3.14 install (candle.exe/light.exe); see wix/README.md for the exact command.
+
+  Packages both binaries (lockwatcher-svc.exe, lockwatcher-tray.exe) into one MSI, registers the
+  service natively (ServiceInstall/ServiceControl; no shelling out to the exe's install flag), and records
+  install-time metadata (location, version) under HKLM\Software\LockWatcher. Deliberately does not
+  touch %ProgramData%\LockWatcher\config.toml/Logs or %LOCALAPPDATA%\LockWatcher; those are
+  runtime state owned by the service/tray themselves, not install bookkeeping, so they are not MSI
+  components and survive an uninstall (matches how most Windows apps treat user data on removal).
+-->
+
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+    <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
+<?else ?>
+    <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
+<?endif ?>
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='LockWatcher'
+        UpgradeCode='5518641F-3EEB-4F72-B720-EC5ACD15225A'
+        Manufacturer='LockWatcher'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <Package Id='*'
+            Keywords='Installer'
+            Description='LockWatcher installer'
+            Manufacturer='LockWatcher'
+            InstallerVersion='500'
+            Languages='1033'
+            Compressed='yes'
+            InstallScope='perMachine'
+            SummaryCodepage='1252'
+            />
+
+        <!-- Reinstall/upgrade: an existing install is stopped and replaced in place rather than a
+             second copy stacked side by side. AllowSameVersionUpgrades: without it, re-running the
+             installer after a rebuild that didn't bump the Cargo.toml version (a normal iterative-dev
+             workflow) would not be detected as an upgrade of the existing install, and the new
+             product's ServiceInstall would collide with the still-registered old 'LockWatcher'
+             service (ERROR_SERVICE_EXISTS), failing the whole transaction. -->
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            AllowSameVersionUpgrades='yes'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+
+        <!-- Single embedded cabinet; there is no disk-swap flow, so no DiskPrompt is needed. -->
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes'/>
+
+        <!-- No Repair UI exists for this product (the "NoRepair" ask from TASK.md); NoModify is
+             already set by the WixUI_InstallDir dialog set referenced below. -->
+        <Property Id='ARPNOREPAIR' Value='1'/>
+
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
+                <!-- Default C:\Program Files\LockWatcher; user-configurable via the InstallDir
+                     dialog (WixUI_InstallDir below) or `msiexec /i ... APPLICATIONFOLDER=...`. -->
+                <Directory Id='APPLICATIONFOLDER' Name='LockWatcher'>
+
+                    <Component Id='ServiceExecutable' Guid='*'>
+                        <File
+                            Id='ServiceExe'
+                            Name='lockwatcher-svc.exe'
+                            DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\lockwatcher-svc.exe'
+                            KeyPath='yes'/>
+
+                        <!-- Native MSI service registration, doing what lockwatcher-svc.exe's own
+                             install flag does by hand today, but the standard installer way.
+                             Start='auto' and Account='LocalSystem' match service/src/install.rs's
+                             own install(). -->
+                        <ServiceInstall
+                            Id='LockWatcherServiceInstall'
+                            Type='ownProcess'
+                            Name='LockWatcher'
+                            DisplayName='LockWatcher'
+                            Description='Watches for workstation lock/unlock and screen-saver events and switches the active Windows power plan accordingly.'
+                            Start='auto'
+                            Account='LocalSystem'
+                            ErrorControl='normal'
+                            Vital='yes'/>
+
+                        <!-- Start='install': the service is requested to start immediately after
+                             setup, no manual Start-Service step. Stop='both' + Remove='uninstall': a
+                             running service is stopped before its files are replaced (reinstall/
+                             upgrade) or removed (uninstall), so nothing is ever left orphaned.
+                             Wait='no': do NOT block/fail the MSI transaction on whether the service
+                             actually reaches Running; build_runtime_state() (service/src/main.rs)
+                             can legitimately fail startup (e.g. "Power saver"/"Balanced" not found by
+                             name on a non-English-locale Windows), and that failure is already
+                             reported through the service's own log + Windows Event Log. Rolling back
+                             an otherwise-successful install over a runtime config/locale issue would
+                             be worse than leaving a stopped service to diagnose. -->
+                        <ServiceControl
+                            Id='LockWatcherServiceControl'
+                            Name='LockWatcher'
+                            Start='install'
+                            Stop='both'
+                            Remove='uninstall'
+                            Wait='no'/>
+                    </Component>
+
+                    <Component Id='TrayExecutable' Guid='*'>
+                        <File
+                            Id='TrayExe'
+                            Name='lockwatcher-tray.exe'
+                            DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\lockwatcher-tray.exe'
+                            KeyPath='yes'/>
+
+                        <!-- Cleans up the tray's own per-user autostart entry (tray/src/autostart.rs)
+                             on uninstall, per TASK.md's Phase 5 ask. Only reaches the HKCU hive of
+                             whichever user account performs the uninstall; the same inherent
+                             per-user limitation every HKCU component in a per-machine MSI has. -->
+                        <RemoveRegistryValue
+                            Id='RemoveTrayAutostart'
+                            Root='HKCU'
+                            Key='Software\Microsoft\Windows\CurrentVersion\Run'
+                            Name='LockWatcherTray'/>
+                    </Component>
+
+                    <!-- Install-time bookkeeping only (location/version), per TASK.md's Phase 5
+                         ask; distinct from the service-owned runtime config.toml, which this
+                         installer never touches. -->
+                    <Component Id='InstallRegistry' Guid='*'>
+                        <RegistryKey Root='HKLM' Key='Software\LockWatcher'>
+                            <RegistryValue Type='string' Name='InstallLocation' Value='[APPLICATIONFOLDER]' KeyPath='yes'/>
+                            <RegistryValue Type='string' Name='Version' Value='$(var.Version)'/>
+                        </RegistryKey>
+                    </Component>
+
+                </Directory>
+            </Directory>
+        </Directory>
+
+        <Feature
+            Id='Complete'
+            Title='LockWatcher'
+            Description='LockWatcher service and tray application.'
+            Level='1'
+            ConfigurableDirectory='APPLICATIONFOLDER'
+            AllowAdvertise='no'
+            Absent='disallow'>
+            <ComponentRef Id='ServiceExecutable'/>
+            <ComponentRef Id='TrayExecutable'/>
+            <ComponentRef Id='InstallRegistry'/>
+        </Feature>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
+
+        <!-- WixUI_InstallDir: Welcome -> pick install dir -> Verify -> Progress. Skips the
+             License dialog the stock dialog set includes (there is no EULA for this project)
+             by publishing straight past it in both directions. -->
+        <UI>
+            <UIRef Id='WixUI_InstallDir'/>
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='InstallDirDlg' Order='2'>1</Publish>
+            <Publish Dialog='InstallDirDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='2'>1</Publish>
+        </UI>
+        <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER'/>
+
+    </Product>
+
+</Wix>
