@@ -1,3 +1,4 @@
+mod broadcast;
 mod eventwatch;
 mod install;
 mod pipe_server;
@@ -7,7 +8,10 @@ use std::ffi::OsString;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use broadcast::Broadcaster;
 use lockwatcher_common::eventlog_source::{EventLogSource, Severity};
+use lockwatcher_common::ipc::ServiceEvent;
+use lockwatcher_common::logging::LogHandle;
 use lockwatcher_common::power;
 use lockwatcher_common::service_config::ServiceConfig;
 use runtime::{apply_desired_scheme, RuntimeState};
@@ -39,22 +43,32 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_console() -> anyhow::Result<()> {
+    let broadcaster = Arc::new(Broadcaster::new());
     let dir = lockwatcher_common::paths::service_log_dir();
-    let _guard = lockwatcher_common::logging::init(&dir, "service", true)?;
+    let (_guard, log_handle) =
+        lockwatcher_common::logging::init(&dir, "service", true, log_change_notifier(&broadcaster))?;
     tracing::info!("--- start (console mode) ---");
     check_audit_policy(None);
 
     let state = Arc::new(Mutex::new(build_runtime_state()?));
-    spawn_pipe_server(Arc::clone(&state));
+    spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
 
     let (_subscription, rx) = subscribe_with_retry();
     loop {
         match rx.recv() {
-            Ok(evt) => handle_event(&state, evt),
+            Ok(evt) => handle_event(&state, evt, &broadcaster),
             Err(_) => break,
         }
     }
     Ok(())
+}
+
+/// Builds the callback `logging::init` calls after every successful write to the service log —
+/// broadcasts `LogChanged` so any subscribed tray can re-tail it. Built once, before logging is
+/// even set up, since the broadcaster needs to exist for the closure to capture it.
+fn log_change_notifier(broadcaster: &Arc<Broadcaster>) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    let broadcaster = Arc::clone(broadcaster);
+    Some(Arc::new(move || broadcaster.publish(ServiceEvent::LogChanged)))
 }
 
 /// A dead Security-log subscription would otherwise take the whole process down with it,
@@ -79,18 +93,32 @@ fn subscribe_with_retry() -> (eventwatch::Subscription, mpsc::Receiver<eventwatc
 
 /// Throwaway debug client: `lockwatcher-svc.exe --pipe-test "GET_STATE"` — sends one line to a
 /// running instance's pipe and prints the raw response. Not part of the shipped UX; exists so the
-/// protocol can be exercised without the tray.
+/// protocol can be exercised without the tray. `SUBSCRIBE` is special-cased to print just the
+/// first pushed event (the initial state dump) — the ordinary `send_request` path expects an
+/// `OK`/`ERR`-prefixed response, which a `Subscribe` connection never sends.
 fn run_pipe_test(rest: &[String]) -> anyhow::Result<()> {
+    use lockwatcher_common::ipc;
+
     let line = rest.join(" ");
-    let request = lockwatcher_common::ipc::IpcRequest::decode(&line)?;
-    let response = lockwatcher_common::ipc::send_request(&request)?;
+    let request = ipc::IpcRequest::decode(&line)?;
+
+    if matches!(request, ipc::IpcRequest::Subscribe) {
+        let handle = ipc::connect_to(ipc::PIPE_NAME)?;
+        ipc::write_message(handle, &request.encode())?;
+        let text = ipc::read_message(handle)?;
+        ipc::close_client_handle(handle);
+        println!("{text}");
+        return Ok(());
+    }
+
+    let response = ipc::send_request(&request)?;
     println!("{}", response.encode());
     Ok(())
 }
 
-fn spawn_pipe_server(state: Arc<Mutex<RuntimeState>>) {
+fn spawn_pipe_server(state: Arc<Mutex<RuntimeState>>, broadcaster: Arc<Broadcaster>, log_handle: LogHandle) {
     std::thread::spawn(move || {
-        if let Err(e) = pipe_server::serve(state) {
+        if let Err(e) = pipe_server::serve(state, broadcaster, log_handle) {
             tracing::error!("pipe server exited: {e:#}");
         }
     });
@@ -184,7 +212,7 @@ fn resolve_scheme(
         .or_else(|| power::find_scheme_by_name(all_schemes, fallback_name_match))
 }
 
-fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent) {
+fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent, broadcaster: &Arc<Broadcaster>) {
     let ts = evt.time_created.as_deref().unwrap_or("unknown time");
 
     let (description, now_locked) = match evt.event_id {
@@ -198,20 +226,24 @@ fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent)
         }
     };
 
-    let mut guard = state.lock().unwrap();
-    guard.currently_locked = now_locked;
+    let ipc_state = {
+        let mut guard = state.lock().unwrap();
+        guard.currently_locked = now_locked;
 
-    if guard.automatic {
-        tracing::info!("[{ts}] {description} -> switching (Automatic mode)");
-        apply_desired_scheme(&guard);
-    } else {
-        let pinned_name = guard
-            .pinned
-            .as_ref()
-            .map(|s| s.name.as_str())
-            .unwrap_or("(none)");
-        tracing::info!("[{ts}] {description} -> ignored (Manual mode, pinned to {pinned_name})");
-    }
+        if guard.automatic {
+            tracing::info!("[{ts}] {description} -> switching (Automatic mode)");
+            apply_desired_scheme(&guard);
+        } else {
+            let pinned_name = guard
+                .pinned
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .unwrap_or("(none)");
+            tracing::info!("[{ts}] {description} -> ignored (Manual mode, pinned to {pinned_name})");
+        }
+        guard.to_ipc_state()
+    };
+    broadcaster.publish(ServiceEvent::StateChanged(ipc_state));
 }
 
 fn service_main(_arguments: Vec<OsString>) {
@@ -225,8 +257,10 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn run_service() -> anyhow::Result<()> {
+    let broadcaster = Arc::new(Broadcaster::new());
     let dir = lockwatcher_common::paths::service_log_dir();
-    let _guard = lockwatcher_common::logging::init(&dir, "service", false)?;
+    let (_guard, log_handle) =
+        lockwatcher_common::logging::init(&dir, "service", false, log_change_notifier(&broadcaster))?;
     tracing::info!("--- service start ---");
 
     let event_source = EventLogSource::open(lockwatcher_common::EVENT_SOURCE_NAME).ok();
@@ -289,7 +323,7 @@ fn run_service() -> anyhow::Result<()> {
         }
     };
 
-    spawn_pipe_server(Arc::clone(&state));
+    spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
 
     let (_subscription, rx) = loop {
         if stop_rx.try_recv().is_ok() {
@@ -328,7 +362,7 @@ fn run_service() -> anyhow::Result<()> {
             break;
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(evt) => handle_event(&state, evt),
+            Ok(evt) => handle_event(&state, evt, &broadcaster),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

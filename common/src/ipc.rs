@@ -36,6 +36,17 @@ pub enum IpcRequest {
     SetModeManual { guid: String },
     SetWorking { guid: String },
     SetLocked { guid: String },
+    /// Truncates the service's own current log file. Only meaningful for the service log — the
+    /// tray log is written by the tray itself, which clears it directly via its own `LogHandle`,
+    /// no IPC involved.
+    ClearLog,
+    /// Turns this connection into a long-lived push subscription instead of a one-shot
+    /// request/response: the service never disconnects after replying, it keeps streaming
+    /// `ServiceEvent`s (starting with the current state) until the client goes away. Kept as a
+    /// separate connection kind from the ordinary commands above rather than multiplexed onto the
+    /// same connection, so the already-hardened one-shot request/response path (see the
+    /// `ERROR_PIPE_CONNECTED` regression test below) never has its connection lifecycle touched.
+    Subscribe,
 }
 
 impl IpcRequest {
@@ -46,6 +57,8 @@ impl IpcRequest {
             IpcRequest::SetModeManual { guid } => format!("SET_MODE MANUAL {guid}"),
             IpcRequest::SetWorking { guid } => format!("SET_WORKING {guid}"),
             IpcRequest::SetLocked { guid } => format!("SET_LOCKED {guid}"),
+            IpcRequest::ClearLog => "CLEAR_LOG".to_string(),
+            IpcRequest::Subscribe => "SUBSCRIBE".to_string(),
         }
     }
 
@@ -83,6 +96,8 @@ impl IpcRequest {
                     guid: guid.to_string(),
                 })
             }
+            "CLEAR_LOG" => Ok(IpcRequest::ClearLog),
+            "SUBSCRIBE" => Ok(IpcRequest::Subscribe),
             other => anyhow::bail!("unknown command: {other}"),
         }
     }
@@ -128,37 +143,14 @@ impl IpcResponse {
         }
     }
 
-    fn scheme_ref_line(prefix: &str, scheme: &Option<SchemeRef>) -> String {
-        match scheme {
-            Some(s) => format!("{prefix} {} {}\n", s.guid, s.name),
-            None => format!("{prefix} NONE\n"),
-        }
-    }
-
     pub fn encode(&self) -> String {
         if !self.ok {
             return format!("ERR {}\n", self.error.as_deref().unwrap_or("unknown error"));
         }
         let mut out = String::from("OK\n");
         if let Some(state) = &self.state {
-            out += &format!("MODE {}\n", if state.automatic { "AUTO" } else { "MANUAL" });
-            out += &Self::scheme_ref_line("WORKING", &state.working_scheme);
-            out += &Self::scheme_ref_line("LOCKED", &state.locked_scheme);
-            out += &Self::scheme_ref_line("PINNED", &state.pinned_scheme);
-            out += &format!("CURRENTLY_LOCKED {}\n", state.currently_locked);
-            out += &format!(
-                "AUDIT {}\n",
-                match state.audit_policy_enabled {
-                    Some(true) => "OK",
-                    Some(false) => "NOT_CONFIGURED",
-                    None => "UNKNOWN",
-                }
-            );
-            for scheme in &state.schemes {
-                out += &format!("SCHEME {} {}\n", scheme.guid, scheme.name);
-            }
+            out += &encode_state_body(state);
         }
-        out += "END\n";
         out
     }
 
@@ -172,38 +164,112 @@ impl IpcResponse {
             anyhow::bail!("malformed response: expected OK or ERR, got {first:?}");
         }
 
-        let mut state = ServiceState::default();
-        for line in lines {
-            let line = line.trim();
-            if line.is_empty() || line == "END" {
-                continue;
-            }
-            let mut parts = line.splitn(3, ' ');
-            let key = parts.next().unwrap_or_default();
-            match key {
-                "MODE" => state.automatic = parts.next() == Some("AUTO"),
-                "WORKING" => state.working_scheme = parse_scheme_ref(parts.next(), parts.next()),
-                "LOCKED" => state.locked_scheme = parse_scheme_ref(parts.next(), parts.next()),
-                "PINNED" => state.pinned_scheme = parse_scheme_ref(parts.next(), parts.next()),
-                "CURRENTLY_LOCKED" => state.currently_locked = parts.next() == Some("true"),
-                "AUDIT" => {
-                    state.audit_policy_enabled = match parts.next() {
-                        Some("OK") => Some(true),
-                        Some("NOT_CONFIGURED") => Some(false),
-                        _ => None,
-                    }
-                }
-                "SCHEME" => {
-                    if let Some(scheme) = parse_scheme_ref(parts.next(), parts.next()) {
-                        state.schemes.push(scheme);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(IpcResponse::ok(state))
+        Ok(IpcResponse::ok(decode_state_body(lines)))
     }
+}
+
+/// Push notification from the service, delivered over a `Subscribe` connection (see
+/// [`IpcRequest::Subscribe`]) — never sent in response to an ordinary request/response command.
+#[derive(Debug, Clone)]
+pub enum ServiceEvent {
+    /// Sent once immediately after a successful `SUBSCRIBE`, and again every time any part of
+    /// `ServiceState` changes afterward — regardless of what triggered it (an IPC command, a
+    /// 4800-4803 event, or, in the future, an externally-detected power-scheme change nothing in
+    /// this codebase initiated).
+    StateChanged(ServiceState),
+    /// The service's own log file changed — appended to, or replaced/truncated (an explicit
+    /// `CLEAR_LOG`, or, in the future, autonomous size-cap enforcement). Deliberately carries no
+    /// reason: every cause needs the same reaction (the tray's log viewer re-checks the file), so
+    /// there is nothing for a receiver to branch on.
+    LogChanged,
+}
+
+impl ServiceEvent {
+    pub fn encode(&self) -> String {
+        match self {
+            ServiceEvent::StateChanged(state) => {
+                let mut out = String::from("EVENT STATE\n");
+                out += &encode_state_body(state);
+                out
+            }
+            ServiceEvent::LogChanged => "EVENT LOG_CHANGED SERVICE\n".to_string(),
+        }
+    }
+
+    pub fn decode(text: &str) -> anyhow::Result<Self> {
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or_default().trim();
+        match first {
+            "EVENT STATE" => Ok(ServiceEvent::StateChanged(decode_state_body(lines))),
+            "EVENT LOG_CHANGED SERVICE" => Ok(ServiceEvent::LogChanged),
+            other => anyhow::bail!("malformed event: {other:?}"),
+        }
+    }
+}
+
+fn scheme_ref_line(prefix: &str, scheme: &Option<SchemeRef>) -> String {
+    match scheme {
+        Some(s) => format!("{prefix} {} {}\n", s.guid, s.name),
+        None => format!("{prefix} NONE\n"),
+    }
+}
+
+/// Shared wire body for a full state dump — used both by `IpcResponse::encode` (prefixed `OK`)
+/// and `ServiceEvent::encode` (prefixed `EVENT STATE`), since both carry exactly the same
+/// `ServiceState` payload.
+fn encode_state_body(state: &ServiceState) -> String {
+    let mut out = String::new();
+    out += &format!("MODE {}\n", if state.automatic { "AUTO" } else { "MANUAL" });
+    out += &scheme_ref_line("WORKING", &state.working_scheme);
+    out += &scheme_ref_line("LOCKED", &state.locked_scheme);
+    out += &scheme_ref_line("PINNED", &state.pinned_scheme);
+    out += &format!("CURRENTLY_LOCKED {}\n", state.currently_locked);
+    out += &format!(
+        "AUDIT {}\n",
+        match state.audit_policy_enabled {
+            Some(true) => "OK",
+            Some(false) => "NOT_CONFIGURED",
+            None => "UNKNOWN",
+        }
+    );
+    for scheme in &state.schemes {
+        out += &format!("SCHEME {} {}\n", scheme.guid, scheme.name);
+    }
+    out += "END\n";
+    out
+}
+
+fn decode_state_body<'a>(lines: impl Iterator<Item = &'a str>) -> ServiceState {
+    let mut state = ServiceState::default();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() || line == "END" {
+            continue;
+        }
+        let mut parts = line.splitn(3, ' ');
+        let key = parts.next().unwrap_or_default();
+        match key {
+            "MODE" => state.automatic = parts.next() == Some("AUTO"),
+            "WORKING" => state.working_scheme = parse_scheme_ref(parts.next(), parts.next()),
+            "LOCKED" => state.locked_scheme = parse_scheme_ref(parts.next(), parts.next()),
+            "PINNED" => state.pinned_scheme = parse_scheme_ref(parts.next(), parts.next()),
+            "CURRENTLY_LOCKED" => state.currently_locked = parts.next() == Some("true"),
+            "AUDIT" => {
+                state.audit_policy_enabled = match parts.next() {
+                    Some("OK") => Some(true),
+                    Some("NOT_CONFIGURED") => Some(false),
+                    _ => None,
+                }
+            }
+            "SCHEME" => {
+                if let Some(scheme) = parse_scheme_ref(parts.next(), parts.next()) {
+                    state.schemes.push(scheme);
+                }
+            }
+            _ => {}
+        }
+    }
+    state
 }
 
 #[cfg(test)]
@@ -251,6 +317,41 @@ mod tests {
                 audit
             );
         }
+    }
+
+    /// `ServiceEvent` shares its state-dump body with `IpcResponse` (`encode_state_body` /
+    /// `decode_state_body`) but a different first line (`EVENT STATE` vs `OK`) — this pins that
+    /// the shared body survives the refactor intact, for both event variants a subscriber will
+    /// ever actually receive.
+    #[test]
+    fn service_event_round_trips() {
+        let state = sample_state(Some(true));
+        let encoded = ServiceEvent::StateChanged(state.clone()).encode();
+        assert!(encoded.starts_with("EVENT STATE\n"));
+        match ServiceEvent::decode(&encoded).expect("decode failed") {
+            ServiceEvent::StateChanged(decoded) => assert_eq!(decoded, state),
+            ServiceEvent::LogChanged => panic!("expected StateChanged"),
+        }
+
+        let encoded = ServiceEvent::LogChanged.encode();
+        assert!(matches!(
+            ServiceEvent::decode(&encoded).expect("decode failed"),
+            ServiceEvent::LogChanged
+        ));
+    }
+
+    /// `ClearLog`/`Subscribe` need to round-trip through the same text wire format as every other
+    /// command — a plain regression pin, since both were added after the original request set.
+    #[test]
+    fn clear_log_and_subscribe_round_trip() {
+        assert!(matches!(
+            IpcRequest::decode(&IpcRequest::ClearLog.encode()).unwrap(),
+            IpcRequest::ClearLog
+        ));
+        assert!(matches!(
+            IpcRequest::decode(&IpcRequest::Subscribe.encode()).unwrap(),
+            IpcRequest::Subscribe
+        ));
     }
 
     /// Regression test for the round-4 hang: `ConnectNamedPipe` can return `ERROR_PIPE_CONNECTED`
@@ -478,10 +579,24 @@ pub fn send_request(request: &IpcRequest) -> anyhow::Result<IpcResponse> {
 
 /// Same as [`send_request`], parameterized by pipe name — see [`accept_one_on`].
 pub fn send_request_to(pipe_name: &str, request: &IpcRequest) -> anyhow::Result<IpcResponse> {
+    let handle = connect_to(pipe_name)?;
+    write_message(handle, &request.encode())?;
+    let response_text = read_message(handle)?;
+    close_client_handle(handle);
+    IpcResponse::decode(&response_text)
+}
+
+/// Client-side: opens a connection to an existing named pipe, retrying while every instance is
+/// currently busy. Split out from [`send_request_to`] so a caller that wants more than one
+/// request/response round trip over the same connection — currently just the [`Subscribe`]
+/// push channel — can drive the handle itself instead of getting it closed after one message.
+///
+/// [`Subscribe`]: IpcRequest::Subscribe
+pub fn connect_to(pipe_name: &str) -> anyhow::Result<HANDLE> {
     let name = HSTRING::from(pipe_name);
     let desired_access = (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0;
 
-    let handle = loop {
+    loop {
         let result = unsafe {
             CreateFileW(
                 &name,
@@ -494,7 +609,7 @@ pub fn send_request_to(pipe_name: &str, request: &IpcRequest) -> anyhow::Result<
             )
         };
         match result {
-            Ok(h) => break h,
+            Ok(h) => return Ok(h),
             Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
                 unsafe {
                     let _ = WaitNamedPipeW(&name, 2000);
@@ -503,13 +618,13 @@ pub fn send_request_to(pipe_name: &str, request: &IpcRequest) -> anyhow::Result<
             }
             Err(e) => return Err(e.into()),
         }
-    };
+    }
+}
 
-    write_message(handle, &request.encode())?;
-    let response_text = read_message(handle)?;
+/// Client-side handle close — a plain `CloseHandle`, not [`disconnect`] (which also calls
+/// `DisconnectNamedPipe`, a server-side pipe-instance operation the client side never does).
+pub fn close_client_handle(handle: HANDLE) {
     unsafe {
         let _ = CloseHandle(handle);
     }
-
-    IpcResponse::decode(&response_text)
 }

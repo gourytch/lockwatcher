@@ -553,6 +553,88 @@ pulling in the WiX toolchain as a new build-time dependency.
       same reasoning as why scheme enumeration and audit-policy checks already go through IPC
       instead of the tray touching them directly.
 
+## Known issues / backlog (round 9 — Subscribe/EVENT push channel, closes #17 and #18)
+
+Prompted by wanting the service to be able to tell the tray about things it didn't ask about (a
+future example: the user changes the active power scheme themselves, outside LockWatcher, and the
+tray's Profile checkmark should still catch up without polling `GET_STATE` several times a second).
+The command RPC (`GET_STATE`/`SET_MODE`/`SET_WORKING`/`SET_LOCKED`) is untouched — still one
+connection, one request, one response, disconnect — deliberately, since that exact connection
+lifecycle has already been through several hard-won race fixes (round 4, issue 10). The new
+capability is a second, separate connection kind:
+
+- `IpcRequest::Subscribe` turns a connection into a long-lived push subscription instead of a
+  one-shot request/response: the service never disconnects after replying, it streams
+  `ServiceEvent`s — starting with the current state, so a fresh subscriber isn't blind until the
+  next change — until the client goes away (detected purely by a failed write, since nothing reads
+  on that connection after the initial `SUBSCRIBE`). `service/src/broadcast.rs`'s `Broadcaster`
+  fans a publish out to every currently-subscribed connection, pruning dead ones lazily.
+- `pipe_server::serve` had to stop handling connections serially on its own accept loop (which was
+  fine while every connection was short-lived) and spawn one thread per accepted connection —
+  otherwise a single long-lived subscriber would starve every other client, commands included, of
+  a connection for as long as it stayed open.
+- `ServiceEvent::StateChanged` is broadcast from every point that already mutates `RuntimeState`:
+  the pipe command handler (after `SET_MODE`/`SET_WORKING`/`SET_LOCKED`) and the lock/unlock event
+  handler in `main.rs::handle_event` (previously only `apply_desired_scheme` reacted there — the
+  tray had no way to learn a lock/unlock happened except by polling `GET_STATE`).
+- `ServiceEvent::LogChanged` is broadcast whenever the service's own log file changes, from a
+  single `on_write` callback threaded through `logging::init` — it doesn't distinguish *why* the
+  file changed (an ordinary append, an explicit `CLEAR_LOG`, or, in the future, autonomous
+  size-cap enforcement — see #19 below) because every cause needs the same reaction from a
+  receiver (re-check the file), so there's nothing to branch on.
+
+Closes #17 (live-tail) and #18 (Clear button), though not exactly as either was originally
+scoped:
+
+- **#17**: `LogsWindow::poll`, called every tick from `main.rs`, is a no-op unless the window is
+  visible. While visible, it only re-tails a tab whose newest-file `(name, len, mtime)` signature
+  actually changed since the last check (`log_signature` in `logs_window.rs`) — cheap enough
+  (one `read_dir` + a few `metadata` calls) to run every tick without the flicker/wasted-I/O the
+  original "just call `show()` every tick" approach would have caused. The Service tab's check is
+  also short-circuited by the `LogChanged` push (`Subscriber::take_service_log_changed`), which is
+  belt-and-suspenders today (the local signature check alone would already catch it) but is what
+  will matter once log reads themselves might need to move behind IPC (ACLs on the service log
+  directory tightening further than "admin-readable" is already flagged as a possibility in the
+  Logging section above). **Not done**: still a full re-tail (`set_text` of up to 400 lines) on a
+  detected change, not a true byte-offset incremental append — so a scrolled-up reader's position
+  still gets reset on a real change, just no longer on every idle tick. Left as further polish, not
+  reopened as a numbered issue, since it's strictly better than what existed and the remaining gap
+  is cosmetic.
+- **#18**: One "Clear" button per tab. The Tray tab's button calls `LogHandle::clear()` directly
+  (in-process, no IPC — see `common/src/logging.rs`) — resolving the original open question there
+  turned up a real bug in the *first* attempt at this: opening the log file with `.append(true)`
+  (as `tracing_appender`'s own `RollingFileAppender` did, and as this rewrite's first draft
+  imitated) only grants Windows' `FILE_APPEND_DATA` right, which is *not* sufficient for
+  `set_len`/truncate (`clear` needs `FILE_WRITE_DATA` via `SetEndOfFile`) — failed with
+  `ERROR_ACCESS_DENIED` every time. Fixed by opening for plain write and seeking to the current end
+  once at open time instead, which keeps append-like behavior while leaving `clear` able to
+  truncate. Caught by `logging::tests::clear_resets_write_position_not_just_length`, which also
+  pins the more important property this whole rewrite exists for: a write right after `clear` must
+  produce exactly that write's bytes, no gap of leftover data from before the clear (the original
+  concern about truncating out from under `tracing_appender`'s own internally-held handle, which
+  does not reset that handle's write position). The Service tab's button sends the new
+  `IpcRequest::ClearLog`, which the service handles by calling its own `LogHandle::clear()` and
+  broadcasting `LogChanged`.
+- Known, accepted gap, not fixed: `handle_request`'s `ClearLog` branch logs "service log cleared"
+  *after* truncating, which is correct relative to the synchronous `clear()` call — but any
+  already-queued, not-yet-flushed log records sitting in `tracing_appender`'s async channel at the
+  moment `CLEAR_LOG` arrives are not part of that ordering and could still land in the file right
+  after the truncation, appearing to survive the clear. `CLEAR_LOG` is a rare, deliberate,
+  manually-triggered action, not a hot path, so this is accepted as a narrow edge case rather than
+  something worth synchronizing against the async writer for.
+
+## Known issues / backlog (round 9 — deferred)
+
+19. **Not started, deferred on purpose**: real log size control (a size threshold, and a policy —
+    truncate to empty, keep-tail-N-KB, or rotate to a new dated file — for what happens when a log
+    file left unattended for a long time grows large enough to matter). The natural place to
+    enforce this is the service, since that's where the write actually happens and where `clear`
+    already lives (`LogHandle`/`common/src/logging.rs`) — when built, it should call the same
+    `LogHandle::clear()` (or an equivalent size-triggered variant) and broadcast the same
+    `ServiceEvent::LogChanged` the explicit `CLEAR_LOG` path already uses, so the round-9 protocol
+    work above should not need to change again to support it. Explicitly out of scope for round 9,
+    which only fixes the protocol/plumbing so this doesn't require another protocol revision later.
+
 ## Build phases
 
 1. `common`: config (serde+toml — service-owned `config.toml` for mode/scheme state, per-user path

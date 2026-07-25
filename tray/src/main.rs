@@ -10,10 +10,10 @@ mod menu;
 mod single_instance;
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use native_windows_gui as nwg;
 
-use lockwatcher_common::ipc::IpcRequest;
 use muda::MenuEvent;
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
@@ -31,8 +31,14 @@ fn main() -> anyhow::Result<()> {
     let _instance_guard = guard;
 
     let log_dir = lockwatcher_common::paths::tray_log_dir();
-    let _log_guard = lockwatcher_common::logging::init(&log_dir, "tray", false)?;
+    let (_log_guard, tray_log_handle) = lockwatcher_common::logging::init(&log_dir, "tray", false, None)?;
     tracing::info!("--- tray start ---");
+
+    // Long-lived push subscription to the service's state — separate from the short-lived
+    // request/response calls `ipc_client::request` still makes for commands (see `Subscriber`'s
+    // doc comment for why they're kept apart). Replaces the old "call GET_STATE every tick"
+    // polling for the Profile submenu with "read whatever the service last pushed."
+    let subscriber = ipc_client::Subscriber::spawn();
 
     nwg::init()?;
     nwg::enable_visual_styles();
@@ -63,7 +69,7 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     let config_dialog = ConfigDialog::build(lockwatcher_common::paths::tray_config_path())?;
-    let logs_window = LogsWindow::build()?;
+    let logs_window = LogsWindow::build(tray_log_handle)?;
 
     let mut timer = Default::default();
     nwg::AnimationTimer::builder()
@@ -75,17 +81,19 @@ fn main() -> anyhow::Result<()> {
     let app_menu_tick = Rc::clone(&app_menu);
     let config_dialog_tick = Rc::clone(&config_dialog);
     let logs_window_tick = Rc::clone(&logs_window);
+    let subscriber_tick = Arc::clone(&subscriber);
 
     nwg::full_bind_event_handler(&message_window.handle, move |evt, _data, _handle| {
         if evt != nwg::Event::OnTimerTick {
             return;
         }
 
-        if let Some(state) = ipc_client::request(IpcRequest::GetState) {
+        if let Some(state) = subscriber_tick.latest_state() {
             app_menu_tick.refresh_profile(&state);
         }
 
         config_dialog_tick.poll();
+        logs_window_tick.poll(subscriber_tick.take_service_log_changed());
 
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             tracing::debug!("tray icon event: {event:?}");
