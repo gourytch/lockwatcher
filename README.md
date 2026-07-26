@@ -172,3 +172,7 @@ Remove-Item -Recurse -Force "$env:LOCALAPPDATA\LockWatcher"
 
 The audit policy (see above), if enabled via Check && Fix, is not rolled back by the uninstaller
 — it's a system-wide setting, not part of the application.
+
+## License
+
+[MIT](LICENSE)
