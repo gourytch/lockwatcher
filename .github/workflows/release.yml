@@ -1,0 +1,52 @@
+name: Release
+
+# Builds the release binaries and the MSI installer on a Windows runner via the same
+# build-release.cmd a developer would run locally (see wix/README.md), so CI and local builds
+# never drift apart. Every run uploads the MSI as a workflow artifact (handy for inspecting a
+# build from a plain commit or a manual run); pushing a `v*` tag additionally publishes it as a
+# GitHub Release asset.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries and MSI installer
+        shell: cmd
+        run: build-release.cmd
+
+      - name: Upload MSI as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LockWatcher-msi
+          path: target/wix/LockWatcher.msi
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          $asset = "LockWatcher-$version.msi"
+          Copy-Item target\wix\LockWatcher.msi $asset
+          gh release create "${{ github.ref_name }}" $asset `
+            --title "LockWatcher ${{ github.ref_name }}" `
+            --generate-notes

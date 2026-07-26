@@ -130,8 +130,11 @@ main.wxs` itself packages both binaries into a single MSI. See `wix/README.md` f
 
 ## Installation
 
-Via the built `LockWatcher.msi` (double-click or `msiexec /i LockWatcher.msi`) — requires admin
-rights. The installer:
+Grab the latest `LockWatcher-*.msi` from the [Releases page](../../releases) — pushing a `v*` tag
+builds and publishes it automatically (see `.github/workflows/release.yml`) — or build it yourself
+per the previous section.
+
+Install via double-click or `msiexec /i LockWatcher.msi` — requires admin rights. The installer:
 
 - installs both binaries into the chosen folder (`C:\Program Files\LockWatcher` by default, the
   path can be changed in the setup wizard);
