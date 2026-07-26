@@ -110,11 +110,12 @@ fn main() -> anyhow::Result<()> {
             return;
         }
 
-        if let Some(state) = subscriber_tick.latest_state() {
-            app_menu_tick.refresh_profile(&state);
+        let latest_state = subscriber_tick.latest_state();
+        if let Some(state) = &latest_state {
+            app_menu_tick.refresh_profile(state);
         }
 
-        config_dialog_tick.poll();
+        config_dialog_tick.poll(latest_state);
         logs_window_tick.poll(subscriber_tick.take_service_log_changed());
 
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {

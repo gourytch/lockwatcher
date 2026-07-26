@@ -47,6 +47,13 @@ pub enum IpcRequest {
     /// same connection, so the already-hardened one-shot request/response path (see the
     /// `ERROR_PIPE_CONNECTED` regression test below) never has its connection lifecycle touched.
     Subscribe,
+    /// If fewer than two power schemes are installed, synthesizes a low-power one (duplicated from
+    /// whatever scheme is in use, CPU capped, screen timeout shortened — see
+    /// `lockwatcher_common::AUTO_LOCKED_PROFILE_NAME` and friends) and assigns it as Locked. A
+    /// no-op if two or more schemes already exist. Scheme creation itself needs no elevation, but
+    /// goes through the service like every other scheme mutation (the tray never touches power
+    /// schemes directly).
+    EnsureLockedProfile,
 }
 
 impl IpcRequest {
@@ -59,6 +66,7 @@ impl IpcRequest {
             IpcRequest::SetLocked { guid } => format!("SET_LOCKED {guid}"),
             IpcRequest::ClearLog => "CLEAR_LOG".to_string(),
             IpcRequest::Subscribe => "SUBSCRIBE".to_string(),
+            IpcRequest::EnsureLockedProfile => "ENSURE_LOCKED_PROFILE".to_string(),
         }
     }
 
@@ -98,6 +106,7 @@ impl IpcRequest {
             }
             "CLEAR_LOG" => Ok(IpcRequest::ClearLog),
             "SUBSCRIBE" => Ok(IpcRequest::Subscribe),
+            "ENSURE_LOCKED_PROFILE" => Ok(IpcRequest::EnsureLockedProfile),
             other => anyhow::bail!("unknown command: {other}"),
         }
     }
@@ -351,6 +360,10 @@ mod tests {
         assert!(matches!(
             IpcRequest::decode(&IpcRequest::Subscribe.encode()).unwrap(),
             IpcRequest::Subscribe
+        ));
+        assert!(matches!(
+            IpcRequest::decode(&IpcRequest::EnsureLockedProfile.encode()).unwrap(),
+            IpcRequest::EnsureLockedProfile
         ));
     }
 

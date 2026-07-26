@@ -615,6 +615,35 @@ chosen on a subsequent run with the tray running (including via the new "Launch 
 doesn't otherwise start until next sign-in) → service, files, registry, and the install directory
 itself all gone, no leftover processes.
 
+## Round 13: service no longer fails to start on a machine with only one power scheme installed
+
+Reported live on a second laptop with only the "Balanced" power plan present (no "Power saver" at
+all — genuinely absent, not a localization mismatch). Service log showed:
+
+```
+ERROR initialization failed: Power saver scheme not found
+```
+
+and the tray's Configure dialog showed no profile list and a greyed-out "Check && Fix".
+
+**Root cause**: `build_runtime_state()` (`service/src/main.rs`) hard-failed if either the
+"Balanced" or "Power saver" name-match came up empty. `run_service()` treats that `Err` as fatal
+and stops the service *before* `spawn_pipe_server` ever runs. With no pipe server, the tray's
+`fetch_state_with_retry()` always fails, and `refresh_all()`'s "service unreachable" branch is
+exactly what disables the combos and greys the Fix button — one root cause, not two bugs.
+
+**Fixed**: added `resolve_scheme_with_fallback` (later moved into `service/src/runtime.rs`
+alongside the new `refresh_schemes`, see below) — if neither a configured GUID nor the
+"Balanced"/"Power saver" name-match resolves, it now falls back to whatever scheme *is* installed
+and logs a warning, instead of aborting startup. Only a machine with zero power schemes at all
+still fails to start. Updated the stale `wix/main.wxs` comment that cited the old failure mode as
+the reason `ServiceControl` uses `Wait='no'`.
+
+Verified live: an updated MSI (via `build-release.cmd`) installed cleanly over the existing
+install on the reporting laptop, the service started, and the Configure dialog populated with
+"Balanced" for both Working and Locked, with "Check && Fix" clickable again for the (separately
+flagged) audit-policy issue.
+
 ## Build phases summary
 
 1. `common`: config (serde+toml), logging setup (tracing + tracing-appender + retention pruning +

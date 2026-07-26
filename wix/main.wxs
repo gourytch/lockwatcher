@@ -130,11 +130,13 @@
                              upgrade) or removed (uninstall), so nothing is ever left orphaned.
                              Wait='no': do NOT block/fail the MSI transaction on whether the service
                              actually reaches Running; build_runtime_state() (service/src/main.rs)
-                             can legitimately fail startup (e.g. "Power saver"/"Balanced" not found by
-                             name on a non-English-locale Windows), and that failure is already
-                             reported through the service's own log + Windows Event Log. Rolling back
-                             an otherwise-successful install over a runtime config/locale issue would
-                             be worse than leaving a stopped service to diagnose. -->
+                             can legitimately fail startup (e.g. PowerEnumerate itself failing, or no
+                             power schemes installed on the system at all — a missing "Power saver"/
+                             "Balanced" by name, including on a non-English-locale Windows, now falls
+                             back to whatever scheme *is* installed instead of failing), and that
+                             failure is already reported through the service's own log + Windows
+                             Event Log. Rolling back an otherwise-successful install over a runtime
+                             config issue would be worse than leaving a stopped service to diagnose. -->
                         <ServiceControl
                             Id='LockWatcherServiceControl'
                             Name='LockWatcher'

@@ -19,3 +19,9 @@ pub const EVT_SCREENSAVER_OFF: u32 = 4803;
 /// `service_config.toml` exists and scheme choices are still name-based, not GUID-based).
 pub const POWER_SAVER_NAME_MATCH: &str = "power saver";
 pub const BALANCED_NAME_MATCH: &str = "balanced";
+
+/// Used when synthesizing a Locked profile on a machine that only has one power scheme installed
+/// (so Working and Locked would otherwise be forced identical) — see `IpcRequest::EnsureLockedProfile`.
+pub const AUTO_LOCKED_PROFILE_NAME: &str = "Power saver (LockWatcher)";
+pub const AUTO_LOCKED_PROFILE_MAX_CPU_PERCENT: u32 = 25;
+pub const AUTO_LOCKED_PROFILE_MONITOR_TIMEOUT_SECS: u32 = 180;

@@ -14,7 +14,7 @@ use lockwatcher_common::ipc::ServiceEvent;
 use lockwatcher_common::logging::LogHandle;
 use lockwatcher_common::power;
 use lockwatcher_common::service_config::ServiceConfig;
-use runtime::{apply_desired_scheme, RuntimeState};
+use runtime::{apply_desired_scheme, resolve_scheme_with_fallback, RuntimeState};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState as WinServiceState,
     ServiceType,
@@ -52,6 +52,7 @@ fn run_console() -> anyhow::Result<()> {
 
     let state = Arc::new(Mutex::new(build_runtime_state()?));
     spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
+    spawn_scheme_watcher(Arc::clone(&state), Arc::clone(&broadcaster));
 
     let (_subscription, rx) = subscribe_with_retry();
     loop {
@@ -124,6 +125,26 @@ fn spawn_pipe_server(state: Arc<Mutex<RuntimeState>>, broadcaster: Arc<Broadcast
     });
 }
 
+/// Periodically re-checks installed power schemes and broadcasts a `StateChanged` if anything's
+/// different — a scheme added/removed via Windows Power Options or `powercfg` isn't something this
+/// service is otherwise ever told about. `pipe_server`'s `handle_request` already reconciles on
+/// every tray request (so opening the Configure dialog is always accurate), and `handle_event`
+/// reconciles before every lock/unlock switch (so a deleted scheme is never switched to) — this is
+/// what additionally makes the systray Profile submenu and an already-open Configure dialog pick up
+/// such a change live, without the user having to touch anything. 10s is frequent enough to feel
+/// immediate without adding meaningful overhead to a background LocalSystem thread.
+fn spawn_scheme_watcher(state: Arc<Mutex<RuntimeState>>, broadcaster: Arc<Broadcaster>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let mut guard = state.lock().unwrap();
+        if guard.refresh_schemes() {
+            let ipc_state = guard.to_ipc_state();
+            drop(guard);
+            broadcaster.publish(ServiceEvent::StateChanged(ipc_state));
+        }
+    });
+}
+
 fn check_audit_policy(event_source: Option<&EventLogSource>) {
     match lockwatcher_common::audit::is_other_logon_logoff_auditing_enabled() {
         Ok(true) => tracing::info!("audit policy check: \"Other Logon/Logoff Events\" is enabled"),
@@ -142,25 +163,32 @@ fn check_audit_policy(event_source: Option<&EventLogSource>) {
 
 /// Resolves (and, on a first run, persists) the working/locked schemes and mode. Scheme GUIDs in
 /// `config.toml` win once present; "Balanced"/"Power saver" name-matching is only the bootstrap
-/// default for a brand-new install, exactly like the original script's fail-fast behavior.
+/// default for a brand-new install. Unlike the original script, this no longer fail-fasts the
+/// whole service if a default scheme isn't installed (e.g. a machine with only "Balanced" present,
+/// no "Power saver") — that used to abort startup before the pipe server ever came up, leaving the
+/// tray's Configure dialog permanently "service unreachable" with no way to fix it from the UI.
+/// Instead it falls back to any installed scheme and logs a warning; the user can pick a real
+/// scheme afterward via the tray. Only a machine with *no* power schemes at all still fails.
 fn build_runtime_state() -> anyhow::Result<RuntimeState> {
     let config_path = lockwatcher_common::paths::service_config_path();
     let config = ServiceConfig::load(&config_path);
     let all_schemes = power::enumerate_schemes()?;
 
-    let working = resolve_scheme(
+    let working = resolve_scheme_with_fallback(
         &all_schemes,
         config.working_scheme_guid.as_deref(),
         lockwatcher_common::BALANCED_NAME_MATCH,
+        "Working",
     )
-    .ok_or_else(|| anyhow::anyhow!("Balanced scheme not found"))?;
+    .ok_or_else(|| anyhow::anyhow!("no power schemes found on this system"))?;
 
-    let locked = resolve_scheme(
+    let locked = resolve_scheme_with_fallback(
         &all_schemes,
         config.locked_scheme_guid.as_deref(),
         lockwatcher_common::POWER_SAVER_NAME_MATCH,
+        "Locked",
     )
-    .ok_or_else(|| anyhow::anyhow!("Power saver scheme not found"))?;
+    .ok_or_else(|| anyhow::anyhow!("no power schemes found on this system"))?;
 
     // The pinned scheme is remembered independently of the automatic/manual flag (so toggling
     // "Automatic profile switching" off in the Configure dialog without picking a new scheme from
@@ -201,17 +229,6 @@ fn build_runtime_state() -> anyhow::Result<RuntimeState> {
     Ok(state)
 }
 
-fn resolve_scheme(
-    all_schemes: &[power::PowerScheme],
-    configured_guid: Option<&str>,
-    fallback_name_match: &str,
-) -> Option<power::PowerScheme> {
-    configured_guid
-        .and_then(|g| power::guid_from_string(g).ok())
-        .and_then(|guid| power::find_scheme_by_guid(all_schemes, &guid))
-        .or_else(|| power::find_scheme_by_name(all_schemes, fallback_name_match))
-}
-
 fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent, broadcaster: &Arc<Broadcaster>) {
     let ts = evt.time_created.as_deref().unwrap_or("unknown time");
 
@@ -228,6 +245,9 @@ fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent,
 
     let ipc_state = {
         let mut guard = state.lock().unwrap();
+        // Reconcile against the current scheme list right before acting on it — a scheme the
+        // user deleted since the last check must never be switched to (see `refresh_schemes`).
+        guard.refresh_schemes();
         guard.currently_locked = now_locked;
 
         if guard.automatic {
@@ -324,6 +344,7 @@ fn run_service() -> anyhow::Result<()> {
     };
 
     spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
+    spawn_scheme_watcher(Arc::clone(&state), Arc::clone(&broadcaster));
 
     let (_subscription, rx) = loop {
         if stop_rx.try_recv().is_ok() {

@@ -132,6 +132,10 @@ fn handle_request(
     }
 
     let mut guard = state.lock().unwrap();
+    // Re-sync against the live scheme list on every request, not just at startup — the tray
+    // asking `GET_STATE` (e.g. opening the Configure dialog) must never show a scheme the user
+    // has since deleted, and must always offer one they've since added.
+    let schemes_changed = guard.refresh_schemes();
 
     let result: anyhow::Result<()> = match &request {
         IpcRequest::GetState => Ok(()),
@@ -155,6 +159,7 @@ fn handle_request(
             tracing::info!("locked scheme -> {}", scheme.name);
             guard.locked = scheme;
         }),
+        IpcRequest::EnsureLockedProfile => guard.ensure_locked_profile(),
         IpcRequest::ClearLog | IpcRequest::Subscribe => unreachable!("handled above"),
     };
 
@@ -168,7 +173,7 @@ fn handle_request(
     }
 
     let state = guard.to_ipc_state();
-    if !matches!(request, IpcRequest::GetState) {
+    if !matches!(request, IpcRequest::GetState) || schemes_changed {
         broadcaster.publish(ServiceEvent::StateChanged(state.clone()));
     }
     IpcResponse::ok(state)

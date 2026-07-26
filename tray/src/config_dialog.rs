@@ -69,6 +69,36 @@ fn margin_top(v: f32) -> Rect<D> {
 /// first flicker of any transient hiccup (e.g. this dialog's very first `GET_STATE` of the
 /// process, right after tray startup, contending with whatever else the pipe server happens to be
 /// doing at that exact moment).
+/// Everything "Check && Fix" can address, combined into one status line and one enabled bit — the
+/// audit policy (needs an elevated `auditpol` run) and now also "only one power scheme is
+/// installed" (Working and Locked are then forced to be identical, so lock/unlock switching
+/// achieves nothing; fixed by synthesizing a low-power Locked profile, see `on_fix`).
+fn describe_issues(state: &ServiceState) -> (String, bool) {
+    let mut needs_fix = false;
+
+    let audit_text = match state.audit_policy_enabled {
+        Some(true) => "Audit policy: OK".to_string(),
+        Some(false) => {
+            needs_fix = true;
+            "Audit policy: NOT CONFIGURED - lock/unlock events will never fire".to_string()
+        }
+        None => {
+            needs_fix = true;
+            "Audit policy: could not check (service-side error)".to_string()
+        }
+    };
+
+    if state.schemes.len() < 2 {
+        needs_fix = true;
+        return (
+            format!("{audit_text} | Only one power scheme installed - Locked can't differ from Working"),
+            needs_fix,
+        );
+    }
+
+    (audit_text, needs_fix)
+}
+
 fn fetch_state_with_retry() -> Option<ServiceState> {
     for attempt in 0..4 {
         if attempt > 0 {
@@ -93,7 +123,9 @@ pub struct ConfigDialog {
     locked_label: nwg::Label,
     locked_combo: nwg::ComboBox<String>,
     audit_status_label: nwg::Label,
+    fix_row: nwg::Frame,
     fix_button: nwg::Button,
+    power_options_button: nwg::Button,
     button_row: nwg::Frame,
     save_button: nwg::Button,
     close_button: nwg::Button,
@@ -118,6 +150,7 @@ pub struct ConfigDialog {
     _outer_layout: nwg::FlexboxLayout,
     _working_row_layout: nwg::FlexboxLayout,
     _locked_row_layout: nwg::FlexboxLayout,
+    _fix_row_layout: nwg::FlexboxLayout,
     _button_row_layout: nwg::FlexboxLayout,
 }
 
@@ -192,11 +225,21 @@ impl ConfigDialog {
             .text("Audit policy: checking...")
             .build(&mut audit_status_label)?;
 
+        let mut fix_row = Default::default();
+        nwg::Frame::builder()
+            .parent(&window)
+            .flags(nwg::FrameFlags::VISIBLE)
+            .build(&mut fix_row)?;
         let mut fix_button = Default::default();
         nwg::Button::builder()
-            .parent(&window)
+            .parent(&fix_row)
             .text("Check && Fix")
             .build(&mut fix_button)?;
+        let mut power_options_button = Default::default();
+        nwg::Button::builder()
+            .parent(&fix_row)
+            .text("Power Options")
+            .build(&mut power_options_button)?;
 
         let mut button_row = Default::default();
         nwg::Frame::builder()
@@ -266,6 +309,31 @@ impl ConfigDialog {
                 bottom: points(0.0),
             })
             .build(&mut locked_row_layout)?;
+
+        let mut fix_row_layout = Default::default();
+        nwg::FlexboxLayout::builder()
+            .parent(&fix_row)
+            .auto_size(false)
+            .auto_spacing(None)
+            .flex_direction(FlexDirection::Row)
+            .align_items(AlignItems::Center)
+            .child(&fix_button)
+            .child_size(Size {
+                width: points(130.0),
+                height: D::Percent(1.0),
+            })
+            .child(&power_options_button)
+            .child_size(Size {
+                width: points(130.0),
+                height: D::Percent(1.0),
+            })
+            .child_margin(Rect {
+                start: points(8.0),
+                end: points(0.0),
+                top: points(0.0),
+                bottom: points(0.0),
+            })
+            .build(&mut fix_row_layout)?;
 
         let mut button_row_layout = Default::default();
         nwg::FlexboxLayout::builder()
@@ -338,9 +406,9 @@ impl ConfigDialog {
                 height: points(AUDIT_LABEL_HEIGHT),
             })
             .child_margin(margin_top(PAD * 0.6))
-            .child(&fix_button)
+            .child(&fix_row)
             .child_size(Size {
-                width: points(130.0),
+                width: D::Percent(1.0),
                 height: points(FIX_BUTTON_HEIGHT),
             })
             .child_margin(margin_top(FIX_BUTTON_MARGIN_TOP))
@@ -363,7 +431,9 @@ impl ConfigDialog {
             locked_label,
             locked_combo,
             audit_status_label,
+            fix_row,
             fix_button,
+            power_options_button,
             button_row,
             save_button,
             close_button,
@@ -376,6 +446,7 @@ impl ConfigDialog {
             _outer_layout: outer_layout,
             _working_row_layout: working_row_layout,
             _locked_row_layout: locked_row_layout,
+            _fix_row_layout: fix_row_layout,
             _button_row_layout: button_row_layout,
         });
 
@@ -385,6 +456,7 @@ impl ConfigDialog {
         let close_handle = dialog.close_button.handle;
         let save_handle = dialog.save_button.handle;
         let fix_handle = dialog.fix_button.handle;
+        let power_options_handle = dialog.power_options_button.handle;
         let automatic_handle = dialog.automatic_checkbox.handle;
         let window_handle = dialog.window.handle;
 
@@ -401,6 +473,9 @@ impl ConfigDialog {
                     weak.window.set_visible(false);
                 }
                 nwg::Event::OnButtonClick if handle == fix_handle => weak.on_fix(),
+                nwg::Event::OnButtonClick if handle == power_options_handle => {
+                    weak.on_open_power_options();
+                }
                 nwg::Event::OnButtonClick if handle == automatic_handle => {
                     weak.on_automatic_toggle();
                 }
@@ -449,7 +524,14 @@ impl ConfigDialog {
             self.fix_button.set_enabled(false);
             return;
         };
+        self.apply_state(state);
+    }
 
+    /// Renders a `ServiceState` already in hand — used both by `refresh_all` (its own fresh
+    /// `GET_STATE` round trip) and by `poll` (a state the service already pushed over the
+    /// `Subscribe` channel), so the dialog reflects a scheme the user added/removed via Windows
+    /// Power Options while it's open, not just the next time it happens to be reopened.
+    fn apply_state(&self, state: ServiceState) {
         self.working_combo.set_enabled(true);
         self.locked_combo.set_enabled(true);
         self.automatic_checkbox.set_enabled(true);
@@ -475,22 +557,9 @@ impl ConfigDialog {
                 .set_selection(guids.iter().position(|g| g == &locked.guid));
         }
 
-        match state.audit_policy_enabled {
-            Some(true) => {
-                self.audit_status_label.set_text("Audit policy: OK");
-                self.fix_button.set_enabled(false);
-            }
-            Some(false) => {
-                self.audit_status_label
-                    .set_text("Audit policy: NOT CONFIGURED - lock/unlock events will never fire");
-                self.fix_button.set_enabled(true);
-            }
-            None => {
-                self.audit_status_label
-                    .set_text("Audit policy: could not check (service-side error)");
-                self.fix_button.set_enabled(true);
-            }
-        }
+        let (status_text, needs_fix) = describe_issues(&state);
+        self.audit_status_label.set_text(&status_text);
+        self.fix_button.set_enabled(needs_fix);
 
         *self.scheme_guids.borrow_mut() = guids;
         *self.last_state.borrow_mut() = state;
@@ -500,10 +569,27 @@ impl ConfigDialog {
     /// the background thread spawned by `on_fix` (see there for why it's a background thread and
     /// not a direct call) reports the elevated `auditpol` run has finished, and refreshes the
     /// dialog to show the real post-fix status.
-    pub fn poll(&self) {
+    ///
+    /// `pushed_state` is whatever the service's `Subscribe` channel last delivered (the same feed
+    /// that drives the tray's Profile submenu) — while the dialog is visible and it differs from
+    /// what's currently rendered, apply it directly instead of waiting for the dialog to be
+    /// reopened. This is what makes a power scheme added/removed via Windows Power Options while
+    /// the dialog is sitting open show up without the user closing and reopening it; the service
+    /// pushes a fresh state within 10s of noticing such a change even with no lock/unlock event or
+    /// tray interaction to trigger it (see `spawn_scheme_watcher` in the service).
+    pub fn poll(&self, pushed_state: Option<ServiceState>) {
         if self.fix_watch_active.get() && !self.fix_running.load(Ordering::SeqCst) {
             self.fix_watch_active.set(false);
             self.refresh_all();
+            return;
+        }
+
+        if self.window.visible() {
+            if let Some(state) = pushed_state {
+                if state != *self.last_state.borrow() {
+                    self.apply_state(state);
+                }
+            }
         }
     }
 
@@ -600,8 +686,34 @@ impl ConfigDialog {
         if self.fix_running.swap(true, Ordering::SeqCst) {
             return; // a fix is already in progress; ignore a duplicate click
         }
-        self.fix_watch_active.set(true);
         self.fix_button.set_enabled(false);
+
+        // Only one power scheme installed means Locked can't differ from Working — synthesize a
+        // low-power one first. Unlike the auditpol step below, this is a plain synchronous IPC
+        // round trip (no elevation, no UAC), so it's safe to do right here on the UI thread; the
+        // resulting state is applied immediately rather than waiting for `poll()`.
+        let audit_policy_enabled = if self.last_state.borrow().schemes.len() < 2 {
+            self.audit_status_label
+                .set_text("Creating a Locked power profile...");
+            let Some(state) = ipc_client::request(IpcRequest::EnsureLockedProfile) else {
+                tracing::warn!("could not reach service to create a Locked power profile");
+                self.fix_running.store(false, Ordering::SeqCst);
+                self.refresh_all();
+                return;
+            };
+            let enabled = state.audit_policy_enabled;
+            self.apply_state(state);
+            enabled
+        } else {
+            self.last_state.borrow().audit_policy_enabled
+        };
+
+        if audit_policy_enabled == Some(true) {
+            self.fix_running.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        self.fix_watch_active.set(true);
         self.audit_status_label
             .set_text("Audit policy: applying fix (UAC prompt)...");
 
@@ -613,5 +725,18 @@ impl ConfigDialog {
             }
             fix_running.store(false, Ordering::SeqCst);
         });
+    }
+
+    /// Opens the classic Control Panel "Power Options" applet (`Control Panel\All Control Panel
+    /// Items\Power Options`) so the user can inspect or hand-tune whatever scheme LockWatcher just
+    /// created (or any other scheme) — no elevation needed, just launching an app, so unlike
+    /// `on_fix` this never touches the service.
+    fn on_open_power_options(&self) {
+        if let Err(e) = std::process::Command::new("control.exe")
+            .arg("powercfg.cpl")
+            .spawn()
+        {
+            tracing::warn!("failed to open Power Options: {e:#}");
+        }
     }
 }
