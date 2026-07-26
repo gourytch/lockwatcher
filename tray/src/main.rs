@@ -1,9 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod app_icon;
 mod audit_fix;
 mod autostart;
 mod config_dialog;
-mod icon;
 mod ipc_client;
 mod logs_window;
 mod menu;
@@ -55,13 +55,23 @@ fn main() -> anyhow::Result<()> {
         .build(&mut default_font)?;
     nwg::Font::set_global_default(Some(default_font));
 
+    // A real (if invisible) top-level window, not `nwg::MessageWindow`: nwg's own doc comment on
+    // MessageWindow says it "cannot be enumerated, and does not receive broadcast messages" - which
+    // turns out to mean neither Windows Installer's Restart Manager nor its `util:CloseApplication`
+    // (both use EnumWindows + WM_CLOSE/WM_QUERYENDSESSION to ask running apps to shut down before a
+    // locked file gets replaced) can ever find or signal this window at all. An invisible ordinary
+    // Window (no WindowFlags, so never shown/no taskbar entry) is a real top-level window and so is
+    // actually reachable by those mechanisms - see the OnWindowClose handler below.
     let mut message_window = Default::default();
-    nwg::MessageWindow::builder().build(&mut message_window)?;
+    nwg::Window::builder()
+        .flags(nwg::WindowFlags::empty())
+        .build(&mut message_window)?;
 
     let app_menu = Rc::new(AppMenu::build()?);
 
-    let rgba = icon::generate_rgba(32);
-    let tray_icon = Icon::from_rgba(rgba, 32, 32)?;
+    // Resource id 1, embedded by build.rs from assets/icon.ico — the same icon shown on the
+    // Configure/Logs windows and picked up by the shell for the exe's own icon.
+    let tray_icon = Icon::from_resource(1, Some((32, 32)))?;
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(clone_menu_for_tray(&app_menu.root)))
         .with_tooltip("LockWatcher")
@@ -82,8 +92,20 @@ fn main() -> anyhow::Result<()> {
     let config_dialog_tick = Rc::clone(&config_dialog);
     let logs_window_tick = Rc::clone(&logs_window);
     let subscriber_tick = Arc::clone(&subscriber);
+    let message_window_handle = message_window.handle;
 
-    nwg::full_bind_event_handler(&message_window.handle, move |evt, _data, _handle| {
+    nwg::full_bind_event_handler(&message_window.handle, move |evt, _data, handle| {
+        if evt == nwg::Event::OnWindowClose && handle == message_window_handle {
+            // A graceful-shutdown broadcast (Windows Installer's Restart Manager closing apps
+            // that hold a file it needs to replace during upgrade/uninstall, or a logoff) sends
+            // WM_CLOSE here. Left unhandled, nwg's default is a no-op for this window - the
+            // process lingers holding lockwatcher-tray.exe locked, which is exactly what an
+            // upgrade/uninstall needs released to proceed.
+            tracing::info!("received a shutdown request (WM_CLOSE) on the message window - exiting");
+            nwg::stop_thread_dispatch();
+            return;
+        }
+
         if evt != nwg::Event::OnTimerTick {
             return;
         }

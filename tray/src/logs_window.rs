@@ -10,7 +10,7 @@ use nwg::stretch::style::{Dimension as D, FlexDirection};
 use lockwatcher_common::ipc::IpcRequest;
 use lockwatcher_common::logging::LogHandle;
 
-use crate::ipc_client;
+use crate::{app_icon, ipc_client};
 
 /// Cheap identity for "the newest log file in this directory" — file name plus length and
 /// modified time, from a single `read_dir` + `metadata` scan. Comparing this instead of always
@@ -52,6 +52,8 @@ pub struct LogsWindow {
     tray_text: nwg::TextBox,
     tray_clear: nwg::Button,
     tray_log_handle: LogHandle,
+    // Kept alive for the window's lifetime — see the matching field in `ConfigDialog`.
+    _icon: nwg::Icon,
     service_last: RefCell<Option<LogSignature>>,
     tray_last: RefCell<Option<LogSignature>>,
     _window_layout: nwg::FlexboxLayout,
@@ -93,12 +95,15 @@ fn fill_layout(
 
 impl LogsWindow {
     pub fn build(tray_log_handle: LogHandle) -> anyhow::Result<Rc<Self>> {
+        let icon = app_icon::load()?;
+
         let mut window = Default::default();
         nwg::Window::builder()
             .title("LockWatcher - Logs")
             .size((760, 480))
             .center(true)
             .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::RESIZABLE)
+            .icon(Some(&icon))
             .build(&mut window)?;
 
         // Log lines are timestamp-prefixed and only line up in columns with a fixed-width font —
@@ -179,6 +184,7 @@ impl LogsWindow {
             tray_text,
             tray_clear,
             tray_log_handle,
+            _icon: icon,
             service_last: RefCell::new(None),
             tray_last: RefCell::new(None),
             _window_layout: window_layout,

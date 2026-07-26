@@ -13,6 +13,16 @@ fn main() {
         let manifest = embed_manifest::new_manifest("LockWatcher.Tray")
             .dpi_awareness(embed_manifest::manifest::DpiAwareness::System);
         embed_manifest::embed_manifest(manifest).expect("unable to embed manifest file");
+
+        // Resource id 1 — loaded back at runtime both as the tray icon (`Icon::from_resource(1,
+        // ..)`) and the config/logs window icon (`nwg::EmbedResource::icon(1, ..)`), and picked
+        // up automatically by Explorer/the shell for the exe's own icon (taskbar, Alt+Tab, any
+        // shortcut to it) since it's the only icon resource in the binary.
+        embed_resource::compile("assets/icon.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("unable to embed application icon");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon.rc");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
 }

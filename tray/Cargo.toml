@@ -9,12 +9,13 @@ path = "src/main.rs"
 
 [build-dependencies]
 embed-manifest = "1.5"
+embed-resource = "3.0.11"
 
 [dependencies]
 lockwatcher-common = { path = "../common" }
 tray-icon = "0.24"
 muda = "0.19"
-native-windows-gui = { version = "1.0", default-features = false, features = ["message-window", "textbox", "animation-timer", "combobox", "flexbox", "frame", "tabs"] }
+native-windows-gui = { version = "1.0", default-features = false, features = ["message-window", "textbox", "animation-timer", "combobox", "flexbox", "frame", "tabs", "embed-resource"] }
 anyhow = "1"
 tracing = "0.1"
 winreg = "0.56"

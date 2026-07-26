@@ -1,5 +1,18 @@
 # Building the installer
 
+## One-shot build
+
+`build-release.cmd` (repo root) runs `cargo build --release`, installs `cargo-wix` if it isn't
+already, resolves WiX Toolset v3 (`wix\bin` from a previous run, the `WIX` env var, then `PATH`),
+downloading the portable binaries zip linked below into `wix\bin` if none of those have it, and
+produces `target\wix\LockWatcher.msi` — a single command from a clean checkout to both release
+binaries and the installer. See `build-release.ps1` for the actual steps if something in that
+chain needs debugging.
+
+The rest of this file is the manual, step-by-step equivalent of what that script automates.
+
+## Manual setup
+
 One-time setup:
 
 ```

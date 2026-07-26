@@ -10,7 +10,7 @@ use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection, JustifyCont
 use lockwatcher_common::config::TrayConfig;
 use lockwatcher_common::ipc::{IpcRequest, ServiceState};
 
-use crate::{audit_fix, autostart, ipc_client};
+use crate::{app_icon, audit_fix, autostart, ipc_client};
 
 /// Fixed width given to the "Working session profile:" / "Locked screen profile:" labels, chosen
 /// generously enough that neither label's text clips; the dropdown next to it flex-grows to fill
@@ -20,6 +20,27 @@ const LABEL_WIDTH: f32 = 190.0;
 const ROW_HEIGHT: f32 = 26.0;
 const CHECKBOX_HEIGHT: f32 = 22.0;
 const PAD: f32 = 12.0;
+const AUDIT_LABEL_HEIGHT: f32 = 20.0;
+const FIX_BUTTON_HEIGHT: f32 = 30.0;
+const BUTTON_ROW_HEIGHT: f32 = 32.0;
+const FIX_BUTTON_MARGIN_TOP: f32 = 8.0;
+
+/// Client-area height the outer `FlexboxLayout` actually needs: `FlexboxLayout` only arranges
+/// children within whatever client rect the window already has — it never resizes the window to
+/// fit its content — so the window's own `.size()` must be kept in sync with the sum of every
+/// child height plus every margin plus the outer padding below, by hand. A window sized larger
+/// than this (as a stale literal drifts to once a row height or margin changes) leaves exactly
+/// that much dead space below the last row (`button_row`), which is what round 7 found still
+/// unfixed after round 6 only addressed the separate `auto_size`/`auto_spacing` default-override
+/// bug.
+const CONTENT_HEIGHT: f32 = PAD * 2.0 // outer top + bottom padding
+    + CHECKBOX_HEIGHT // automatic_checkbox
+    + PAD + ROW_HEIGHT // working_row, incl. its top margin
+    + PAD * 0.6 + ROW_HEIGHT // locked_row
+    + PAD + CHECKBOX_HEIGHT // unattended_start
+    + PAD * 0.6 + AUDIT_LABEL_HEIGHT // audit_status_label
+    + FIX_BUTTON_MARGIN_TOP + FIX_BUTTON_HEIGHT // fix_button
+    + PAD + BUTTON_ROW_HEIGHT; // button_row
 
 fn points(v: f32) -> D {
     D::Points(v)
@@ -77,6 +98,10 @@ pub struct ConfigDialog {
     save_button: nwg::Button,
     close_button: nwg::Button,
     tray_config_path: std::path::PathBuf,
+    // Kept alive for the window's lifetime: Windows stores the HICON handle by reference, not by
+    // value, so dropping this (which destroys the icon) while the window still holds it would
+    // leave a dangling handle.
+    _icon: nwg::Icon,
     scheme_guids: RefCell<Vec<String>>,
     last_state: RefCell<ServiceState>,
     // `true` for as long as the elevated `auditpol` child process (spawned on a background
@@ -103,12 +128,15 @@ impl ConfigDialog {
         // here rather than silently drifting from what the checkbox shows.
         let unattended_start_enabled = autostart::is_enabled();
 
+        let icon = app_icon::load()?;
+
         let mut window = Default::default();
         nwg::Window::builder()
             .title("LockWatcher - Configure")
-            .size((520, 300))
+            .size((520, CONTENT_HEIGHT.ceil() as i32))
             .center(true)
             .flags(nwg::WindowFlags::WINDOW)
+            .icon(Some(&icon))
             .build(&mut window)?;
 
         let mut automatic_checkbox = Default::default();
@@ -307,19 +335,19 @@ impl ConfigDialog {
             .child(&audit_status_label)
             .child_size(Size {
                 width: D::Percent(1.0),
-                height: points(20.0),
+                height: points(AUDIT_LABEL_HEIGHT),
             })
             .child_margin(margin_top(PAD * 0.6))
             .child(&fix_button)
             .child_size(Size {
                 width: points(130.0),
-                height: points(30.0),
+                height: points(FIX_BUTTON_HEIGHT),
             })
-            .child_margin(margin_top(8.0))
+            .child_margin(margin_top(FIX_BUTTON_MARGIN_TOP))
             .child(&button_row)
             .child_size(Size {
                 width: D::Percent(1.0),
-                height: points(32.0),
+                height: points(BUTTON_ROW_HEIGHT),
             })
             .child_margin(margin_top(PAD))
             .build(&mut outer_layout)?;
@@ -340,6 +368,7 @@ impl ConfigDialog {
             save_button,
             close_button,
             tray_config_path,
+            _icon: icon,
             scheme_guids: RefCell::new(Vec::new()),
             last_state: RefCell::new(ServiceState::default()),
             fix_running: Arc::new(AtomicBool::new(false)),

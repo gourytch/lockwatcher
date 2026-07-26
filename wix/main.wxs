@@ -17,7 +17,7 @@
     <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
 <?endif ?>
 
-<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi' xmlns:util='http://schemas.microsoft.com/wix/UtilExtension'>
 
     <Product
         Id='*'
@@ -56,6 +56,44 @@
         <!-- No Repair UI exists for this product (the "NoRepair" ask from TASK.md); NoModify is
              already set by the WixUI_InstallDir dialog set referenced below. -->
         <Property Id='ARPNOREPAIR' Value='1'/>
+
+        <!-- Defaults for the two checkboxes on SetupOptionsDlg (see the UI block below). Both
+             default checked per the original ask; note these are NOT re-derived from
+             whatever the machine's current state actually is (e.g. a user who unchecked
+             "unattended start" in the tray's own Configure dialog, then re-runs this installer to
+             upgrade, will have it re-enabled unless they uncheck it here again) - a known, accepted
+             simplification rather than wiring up a registry-backed initial state for a checkbox. -->
+        <Property Id='AUTOSTART_TRAY' Value='1'/>
+        <Property Id='ADD_STARTMENU_SHORTCUT' Value='1'/>
+
+        <!-- Drives ExistingInstallDlg (see the UI block below); default only matters if that
+             dialog is somehow reached without the user picking a radio button first. -->
+        <Property Id='MAINTENANCE_ACTION' Value='Update'/>
+
+        <!-- ExitDialog's stock "launch application" checkbox (WixUI_InstallDir already has the
+             Control for it, just conditioned on this text property being set) - the tray only
+             ever runs per-user, so it's launched here, client-side/unelevated (Impersonate='yes'),
+             from the UI sequence's Finish button, rather than from the elevated execute sequence
+             where the service install runs. Needs WixUtilExtension (wixca.dll's WixShellExec) at
+             both compile and link - see wix/README.md. -->
+        <Property Id='WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT' Value='Launch LockWatcher now'/>
+        <Property Id='WixShellExecTarget' Value='[#TrayExe]'/>
+        <CustomAction Id='LaunchApplication' BinaryKey='WixCA' DllEntry='WixShellExec' Impersonate='yes'/>
+
+        <!-- Found the hard way: Restart Manager's own built-in "close apps holding a locked
+             file" attempt did not actually terminate a running lockwatcher-tray.exe (its message
+             loop wasn't handling whatever RM sent), leaving upgrade/uninstall stuck on the native
+             Files-in-Use prompt. This explicitly sends WM_CLOSE to the tray's window, which
+             tray/src/main.rs's message_window now handles (OnWindowClose -> stop_thread_dispatch)
+             by exiting cleanly instead of ignoring it. RebootPrompt='no': if it still can't be
+             closed for some other reason, don't offer to reboot the machine over it - just show
+             the standard Files-in-Use prompt. -->
+        <util:CloseApplication
+            Id='CloseLockWatcherTray'
+            Target='lockwatcher-tray.exe'
+            CloseMessage='yes'
+            RebootPrompt='no'
+            Description='LockWatcher Tray needs to close before Setup can continue.'/>
 
         <Directory Id='TARGETDIR' Name='SourceDir'>
             <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
@@ -125,6 +163,23 @@
                             Name='LockWatcherTray'/>
                     </Component>
 
+                    <!-- Writes the same HKCU Run-key entry tray/src/autostart.rs::enable() would,
+                         so "Start automatically at sign-in" can be picked at install time instead of
+                         requiring a trip through the tray's own Configure dialog afterwards. Present
+                         only when AUTOSTART_TRAY is set (SetupOptionsDlg's checkbox); same per-user
+                         HKCU-in-a-perMachine-package limitation as RemoveTrayAutostart above - it
+                         only reaches the account running the installer. -->
+                    <Component Id='TrayAutostartRegistry' Guid='*'>
+                        <Condition>AUTOSTART_TRAY</Condition>
+                        <RegistryValue
+                            Root='HKCU'
+                            Key='Software\Microsoft\Windows\CurrentVersion\Run'
+                            Name='LockWatcherTray'
+                            Type='string'
+                            Value='&quot;[#TrayExe]&quot;'
+                            KeyPath='yes'/>
+                    </Component>
+
                     <!-- Install-time bookkeeping only (location/version), per TASK.md's Phase 5
                          ask; distinct from the service-owned runtime config.toml, which this
                          installer never touches. -->
@@ -133,8 +188,39 @@
                             <RegistryValue Type='string' Name='InstallLocation' Value='[APPLICATIONFOLDER]' KeyPath='yes'/>
                             <RegistryValue Type='string' Name='Version' Value='$(var.Version)'/>
                         </RegistryKey>
+                        <!-- Found via a real end-to-end uninstall test: MSI removes files but never
+                             the directory that held them unless something explicitly says to -
+                             without this, C:\Program Files\LockWatcher was left behind, empty, after
+                             every file/component in it was correctly removed. -->
+                        <RemoveFolder Id='RemoveApplicationFolder' On='uninstall'/>
                     </Component>
 
+                </Directory>
+            </Directory>
+
+            <!-- Start Menu shortcut, present only when ADD_STARTMENU_SHORTCUT is set
+                 (SetupOptionsDlg's checkbox, default checked). -->
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ApplicationProgramsFolder' Name='LockWatcher'>
+                    <Component Id='StartMenuShortcut' Guid='*'>
+                        <Condition>ADD_STARTMENU_SHORTCUT</Condition>
+                        <Shortcut
+                            Id='TrayStartMenuShortcut'
+                            Name='LockWatcher'
+                            Description='Configure LockWatcher and view its logs'
+                            Target='[#TrayExe]'
+                            WorkingDirectory='APPLICATIONFOLDER'/>
+                        <RemoveFolder Id='RemoveApplicationProgramsFolder' On='uninstall'/>
+                        <!-- Same per-user-HKCU-in-a-perMachine-package caveat as the autostart
+                             components above; used only as this component's required KeyPath. -->
+                        <RegistryValue
+                            Root='HKCU'
+                            Key='Software\LockWatcher'
+                            Name='StartMenuShortcutInstalled'
+                            Type='integer'
+                            Value='1'
+                            KeyPath='yes'/>
+                    </Component>
                 </Directory>
             </Directory>
         </Directory>
@@ -149,18 +235,109 @@
             Absent='disallow'>
             <ComponentRef Id='ServiceExecutable'/>
             <ComponentRef Id='TrayExecutable'/>
+            <ComponentRef Id='TrayAutostartRegistry'/>
             <ComponentRef Id='InstallRegistry'/>
+            <ComponentRef Id='StartMenuShortcut'/>
         </Feature>
 
         <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
 
-        <!-- WixUI_InstallDir: Welcome -> pick install dir -> Verify -> Progress. Skips the
-             License dialog the stock dialog set includes (there is no EULA for this project)
-             by publishing straight past it in both directions. -->
+        <!-- WixUI_InstallDir dialog flow, extended from the stock Welcome -> pick install dir ->
+             Verify -> Progress with two custom dialogs spliced in (both new Dialog Ids, so no
+             stock dialog is redefined - only the Next/Back routing between them is overridden by
+             authoring extra Publish rows at a higher Order than whatever the library ships, which
+             wins since later-evaluated NewDialog/Property events for the same control simply
+             supersede earlier ones):
+
+               WelcomeDlg, fresh install or new-build upgrade: -> InstallDirDlg
+               WelcomeDlg, WIX_UPGRADE_DETECTED (same UpgradeCode already on the machine):
+                 -> ExistingInstallDlg, Update/Reinstall chosen -> InstallDirDlg
+                 -> ExistingInstallDlg, Remove chosen -> VerifyReadyDlg
+               InstallDirDlg -> SetupOptionsDlg -> VerifyReadyDlg -> ProgressDlg
+
+             Skips the License dialog the stock dialog set includes (there is no EULA for this
+             project) by publishing straight past it in both directions. -->
         <UI>
             <UIRef Id='WixUI_InstallDir'/>
-            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='InstallDirDlg' Order='2'>1</Publish>
+
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='InstallDirDlg' Order='2'>NOT WIX_UPGRADE_DETECTED</Publish>
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='ExistingInstallDlg' Order='3'>WIX_UPGRADE_DETECTED</Publish>
+
             <Publish Dialog='InstallDirDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='2'>1</Publish>
+            <!-- Order 5: strictly after the stock library's own Next rules (which top out at
+                 Order 4, going to VerifyReadyDlg) - same-Ordering ties between a library row and
+                 an authored one are unspecified/implementation-order, so this must be higher, not
+                 equal, to reliably win. -->
+            <Publish Dialog='InstallDirDlg' Control='Next' Event='NewDialog' Value='SetupOptionsDlg' Order='5'>1</Publish>
+
+            <!-- Asks the two install-time questions (autostart / Start Menu shortcut) that used to
+                 only be reachable via the tray's own Configure dialog after the fact. -->
+            <Dialog Id='SetupOptionsDlg' Width='370' Height='270' Title='[ProductName] Setup'>
+                <Control Id='BannerBitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='44' TabSkip='no' Text='!(loc.InstallDirDlgBannerBitmap)'/>
+                <Control Id='BannerLine' Type='Line' X='0' Y='44' Width='370' Height='0'/>
+                <Control Id='BottomLine' Type='Line' X='0' Y='234' Width='370' Height='0'/>
+                <Control Id='Title' Type='Text' X='15' Y='6' Width='240' Height='15' Transparent='yes' NoPrefix='yes' Text='Additional options'/>
+                <Control Id='Description' Type='Text' X='25' Y='23' Width='320' Height='15' Transparent='yes' NoPrefix='yes' Text='Choose additional setup options.'/>
+
+                <Control Id='AutostartCheckBox' Type='CheckBox' X='25' Y='65' Width='320' Height='18' Property='AUTOSTART_TRAY' CheckBoxValue='1' Text='Start LockWatcher Tray automatically when I sign in'/>
+                <Control Id='StartMenuCheckBox' Type='CheckBox' X='25' Y='90' Width='320' Height='18' Property='ADD_STARTMENU_SHORTCUT' CheckBoxValue='1' Text='Add a Start Menu shortcut'/>
+
+                <Control Id='Back' Type='PushButton' X='180' Y='243' Width='56' Height='17' Text='!(loc.WixUIBack)'>
+                    <Publish Event='NewDialog' Value='InstallDirDlg'>1</Publish>
+                </Control>
+                <Control Id='Next' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='!(loc.WixUINext)'>
+                    <Publish Event='NewDialog' Value='VerifyReadyDlg'>1</Publish>
+                </Control>
+                <Control Id='Cancel' Type='PushButton' X='304' Y='243' Width='56' Height='17' Cancel='yes' Text='!(loc.WixUICancel)'>
+                    <Publish Event='SpawnDialog' Value='CancelDlg'>1</Publish>
+                </Control>
+            </Dialog>
+
+            <!-- Shown instead of InstallDirDlg when a previous LockWatcher install (any version
+                 sharing the same UpgradeCode) is detected - WIX_UPGRADE_DETECTED is populated by
+                 the MajorUpgrade element's FindRelatedProducts search, which runs in both
+                 InstallUISequence and InstallExecuteSequence before these dialogs are reached. -->
+            <Dialog Id='ExistingInstallDlg' Width='370' Height='270' Title='[ProductName] Setup'>
+                <Control Id='BannerBitmap' Type='Bitmap' X='0' Y='0' Width='370' Height='44' TabSkip='no' Text='!(loc.InstallDirDlgBannerBitmap)'/>
+                <Control Id='BannerLine' Type='Line' X='0' Y='44' Width='370' Height='0'/>
+                <Control Id='BottomLine' Type='Line' X='0' Y='234' Width='370' Height='0'/>
+                <Control Id='Title' Type='Text' X='15' Y='6' Width='240' Height='15' Transparent='yes' NoPrefix='yes' Text='Welcome back'/>
+                <Control Id='Description' Type='Text' X='25' Y='23' Width='330' Height='25' Transparent='yes' NoPrefix='yes' Text='[ProductName] is already installed on this computer. What would you like to do?'/>
+
+                <Control Id='ActionGroup' Type='RadioButtonGroup' X='25' Y='60' Width='320' Height='80' Property='MAINTENANCE_ACTION'>
+                    <RadioButtonGroup Property='MAINTENANCE_ACTION'>
+                        <RadioButton Value='Update' X='0' Y='0' Width='320' Height='18' Text='Update to this version'/>
+                        <RadioButton Value='Reinstall' X='0' Y='25' Width='320' Height='18' Text='Reinstall (replace the current files and service registration)'/>
+                        <RadioButton Value='Remove' X='0' Y='50' Width='320' Height='18' Text='Remove [ProductName] from this computer'/>
+                    </RadioButtonGroup>
+                </Control>
+
+                <Control Id='Back' Type='PushButton' X='180' Y='243' Width='56' Height='17' Text='!(loc.WixUIBack)'>
+                    <Publish Event='NewDialog' Value='WelcomeDlg'>1</Publish>
+                </Control>
+                <Control Id='Next' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='!(loc.WixUINext)'>
+                    <Publish Event='NewDialog' Value='InstallDirDlg' Order='1'>MAINTENANCE_ACTION = "Update" OR MAINTENANCE_ACTION = "Reinstall"</Publish>
+                    <!-- Remove: RemoveExistingProducts (unconditionally scheduled by MajorUpgrade,
+                         keyed off the Upgrade table/UpgradeCode) removes the already-installed old
+                         product regardless of this property; setting REMOVE=ALL on this run's own
+                         (never-yet-installed) ProductCode makes its own feature/component actions
+                         compute to "stay absent" instead of installing anything - net effect, the
+                         machine ends up with nothing installed. WixUI_InstallMode is set too so
+                         VerifyReadyDlg's stock text/button reflect "Remove" if it honors that
+                         property; REMOVE=ALL is what actually matters functionally either way. -->
+                    <Publish Property='WixUI_InstallMode' Value='Remove' Order='2'>MAINTENANCE_ACTION = "Remove"</Publish>
+                    <Publish Property='REMOVE' Value='ALL' Order='3'>MAINTENANCE_ACTION = "Remove"</Publish>
+                    <Publish Event='NewDialog' Value='VerifyReadyDlg' Order='4'>MAINTENANCE_ACTION = "Remove"</Publish>
+                </Control>
+                <Control Id='Cancel' Type='PushButton' X='304' Y='243' Width='56' Height='17' Cancel='yes' Text='!(loc.WixUICancel)'>
+                    <Publish Event='SpawnDialog' Value='CancelDlg'>1</Publish>
+                </Control>
+            </Dialog>
+
+            <!-- REMOVE &lt;&gt; "ALL" excludes both the Remove path above and a plain uninstall
+                 (Programs and Features / msiexec /x, which sets REMOVE=ALL itself) - never launch
+                 the tray right after removing it. -->
+            <Publish Dialog='ExitDialog' Control='Finish' Event='DoAction' Value='LaunchApplication' Order='9'>WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND REMOVE &lt;&gt; "ALL"</Publish>
         </UI>
         <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER'/>
 

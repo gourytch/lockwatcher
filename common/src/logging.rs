@@ -4,75 +4,114 @@ use std::sync::{Arc, Mutex};
 
 use tracing_appender::non_blocking::WorkerGuard;
 
-const RETENTION_DAYS: u64 = 14;
+const DEFAULT_MAX_FILE_BYTES: u64 = 200 * 1024;
+const DEFAULT_MAX_FILES: usize = 3;
 
-/// Owns the actual on-disk file, reopening it whenever the calendar date changes (daily rotation,
-/// same cadence the original `tracing_appender::rolling::Rotation::DAILY` gave us). Written to
-/// only through the mutex in [`LogHandle`]/[`NotifyingWriter`] below, which is exactly what makes
-/// [`clear`](Self::clear) safe to call from a different thread than the one appending log lines —
-/// unlike truncating the file out from under `tracing_appender`'s own internally-held handle
-/// (which does not reset that handle's write position, leaving a hole of NUL bytes up to the old
-/// length on the next append), this always truncates and resets the same handle every write goes
-/// through.
+/// Owns the actual on-disk file, rotating it to a numbered backup whenever a write would push it
+/// past `max_bytes` (size-triggered rotation, not the calendar-day rotation this replaced — see
+/// TASK.md). Written to only through the mutex in [`LogHandle`]/[`NotifyingWriter`] below, which
+/// is exactly what makes [`clear`](Self::clear) safe to call from a different thread than the one
+/// appending log lines — unlike truncating the file out from under `tracing_appender`'s own
+/// internally-held handle (which does not reset that handle's write position, leaving a hole of
+/// NUL bytes up to the old length on the next append), this always truncates and resets the same
+/// handle every write goes through.
 struct LogFile {
     dir: PathBuf,
     prefix: String,
-    open: Option<(String, std::fs::File)>,
+    max_bytes: u64,
+    max_files: usize,
+    open: Option<std::fs::File>,
+    len: u64,
 }
 
 impl LogFile {
     fn new(dir: PathBuf, prefix: String) -> Self {
+        Self::with_limits(dir, prefix, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES)
+    }
+
+    fn with_limits(dir: PathBuf, prefix: String, max_bytes: u64, max_files: usize) -> Self {
         Self {
             dir,
             prefix,
+            max_bytes,
+            max_files,
             open: None,
+            len: 0,
         }
     }
 
-    fn today() -> String {
-        use time::macros::format_description;
-        let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-        now.format(format_description!("[year]-[month]-[day]"))
-            .unwrap_or_else(|_| "unknown-date".to_string())
+    fn base_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.log", self.prefix))
+    }
+
+    fn backup_path(&self, n: usize) -> PathBuf {
+        self.dir.join(format!("{}.log.{}", self.prefix, n))
     }
 
     fn ensure_open(&mut self) -> std::io::Result<&mut std::fs::File> {
-        let today = Self::today();
-        let stale = match &self.open {
-            Some((date, _)) => *date != today,
-            None => true,
-        };
-        if stale {
+        if self.open.is_none() {
             std::fs::create_dir_all(&self.dir)?;
-            let path = self.dir.join(format!("{}.{}.log", self.prefix, today));
             // Deliberately not `.append(true)`: on Windows that grants `FILE_APPEND_DATA` only,
             // which is not enough for `set_len`/truncate (`clear` below needs `SetEndOfFile`,
             // which requires `FILE_WRITE_DATA`) — opening for plain write and seeking to the
             // current end ourselves gets the same append behavior with the access rights `clear`
             // also needs.
-            let mut file = std::fs::OpenOptions::new().create(true).write(true).open(path)?;
-            file.seek(SeekFrom::End(0))?;
-            self.open = Some((today, file));
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(self.base_path())?;
+            self.len = file.seek(SeekFrom::End(0))?;
+            self.open = Some(file);
         }
-        Ok(&mut self.open.as_mut().unwrap().1)
+        Ok(self.open.as_mut().unwrap())
+    }
+
+    /// Shifts `<prefix>.log.1` -> `.2` -> ... , dropping whatever falls off the end of
+    /// `max_files`, then moves the active file to `.1`. Closes the handle first — Windows won't
+    /// let you rename a file out from under an open handle to it. Leaves `open`/`len` cleared so
+    /// the next [`ensure_open`](Self::ensure_open) starts a fresh, empty active file.
+    fn rotate(&mut self) {
+        self.open = None;
+        self.len = 0;
+        if self.max_files <= 1 {
+            let _ = std::fs::remove_file(self.base_path());
+            return;
+        }
+        let backups = self.max_files - 1;
+        let _ = std::fs::remove_file(self.backup_path(backups));
+        for i in (1..backups).rev() {
+            let from = self.backup_path(i);
+            if from.exists() {
+                let _ = std::fs::rename(&from, self.backup_path(i + 1));
+            }
+        }
+        let _ = std::fs::rename(self.base_path(), self.backup_path(1));
     }
 
     fn clear(&mut self) -> std::io::Result<()> {
         let file = self.ensure_open()?;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
+        self.len = 0;
         Ok(())
     }
 }
 
 impl Write for LogFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.ensure_open()?.write(buf)
+        self.ensure_open()?;
+        if self.len > 0 && self.len + buf.len() as u64 > self.max_bytes {
+            self.rotate();
+            self.ensure_open()?;
+        }
+        let written = self.open.as_mut().unwrap().write(buf)?;
+        self.len += written as u64;
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.open {
-            Some((_, f)) => f.flush(),
+            Some(f) => f.flush(),
             None => Ok(()),
         }
     }
@@ -129,7 +168,6 @@ pub fn init(
     on_write: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> anyhow::Result<(WorkerGuard, LogHandle)> {
     std::fs::create_dir_all(dir)?;
-    prune_old_logs(dir, prefix, RETENTION_DAYS);
 
     let file = Arc::new(Mutex::new(LogFile::new(dir.to_path_buf(), prefix.to_string())));
     let handle = LogHandle(Arc::clone(&file));
@@ -165,38 +203,6 @@ pub fn init(
     Ok((guard, handle))
 }
 
-fn prune_old_logs(dir: &Path, prefix: &str, retention_days: u64) {
-    let cutoff = match std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
-        retention_days * 24 * 60 * 60,
-    )) {
-        Some(t) => t,
-        None => return,
-    };
-
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-        if !name.starts_with(prefix) {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(modified) = meta.modified() {
-                if modified < cutoff {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,12 +233,47 @@ mod tests {
         file.write_all(b"ab").unwrap();
         file.flush().unwrap();
 
-        let path = dir.join(format!("test.{}.log", LogFile::today()));
-        let contents = std::fs::read(&path).unwrap();
+        let contents = std::fs::read(dir.join("test.log")).unwrap();
         assert_eq!(
             contents, b"ab",
             "clear must reset the write position, not just the length"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pins the numbered-backup shuffle: with `max_files = 3` (1 active + 2 backups), a run of
+    /// writes that each force rotation should leave `.1` holding the most recently rotated-out
+    /// content, `.2` the one before that, and nothing older lying around.
+    #[test]
+    fn rotation_shuffles_backups_and_drops_oldest() {
+        let dir = temp_dir("rotate-shuffle");
+        let mut file = LogFile::with_limits(dir.clone(), "test".to_string(), 10, 3);
+
+        file.write_all(b"aaaaaaaaaa").unwrap(); // fills the active file to exactly max_bytes
+        file.write_all(b"bbbbbbbbbb").unwrap(); // doesn't fit -> rotates aaaa... to .1 first
+        file.write_all(b"cccccccccc").unwrap(); // rotates: .1->.2 (aaaa...), active->.1 (bbbb...)
+
+        assert_eq!(std::fs::read(dir.join("test.log")).unwrap(), b"cccccccccc");
+        assert_eq!(std::fs::read(dir.join("test.log.1")).unwrap(), b"bbbbbbbbbb");
+        assert_eq!(std::fs::read(dir.join("test.log.2")).unwrap(), b"aaaaaaaaaa");
+        assert!(!dir.join("test.log.3").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `max_files = 1` means no backups at all — rotation must just drop the oversized active
+    /// file and start clean, not rename it into a `.1` that would never get cleaned up.
+    #[test]
+    fn rotation_with_max_files_one_drops_active_file_instead_of_renaming() {
+        let dir = temp_dir("rotate-no-backups");
+        let mut file = LogFile::with_limits(dir.clone(), "test".to_string(), 5, 1);
+
+        file.write_all(b"aaaaa").unwrap();
+        file.write_all(b"bbbbb").unwrap();
+
+        assert_eq!(std::fs::read(dir.join("test.log")).unwrap(), b"bbbbb");
+        assert!(!dir.join("test.log.1").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
