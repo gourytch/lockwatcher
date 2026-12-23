@@ -6,7 +6,7 @@ mod runtime;
 
 use std::ffi::OsString;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broadcast::Broadcaster;
 use lockwatcher_common::eventlog_source::{EventLogSource, Severity};
@@ -16,8 +16,8 @@ use lockwatcher_common::power;
 use lockwatcher_common::service_config::ServiceConfig;
 use runtime::{apply_desired_scheme, resolve_scheme_with_fallback, RuntimeState};
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState as WinServiceState,
-    ServiceType,
+    PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode,
+    ServiceState as WinServiceState, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
@@ -51,6 +51,7 @@ fn run_console() -> anyhow::Result<()> {
     check_audit_policy(None);
 
     let state = Arc::new(Mutex::new(build_runtime_state()?));
+    apply_at_start(&state);
     spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
     spawn_scheme_watcher(Arc::clone(&state), Arc::clone(&broadcaster));
 
@@ -133,11 +134,23 @@ fn spawn_pipe_server(state: Arc<Mutex<RuntimeState>>, broadcaster: Arc<Broadcast
 /// what additionally makes the systray Profile submenu and an already-open Configure dialog pick up
 /// such a change live, without the user having to touch anything. 10s is frequent enough to feel
 /// immediate without adding meaningful overhead to a background LocalSystem thread.
+///
+/// The same tick also ends the post-resume Working hold (`on_resume`): if the session is still
+/// locked when it runs out, the Locked scheme goes back on, within ~10 s of the deadline.
 fn spawn_scheme_watcher(state: Arc<Mutex<RuntimeState>>, broadcaster: Arc<Broadcaster>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(10));
         let mut guard = state.lock().unwrap();
-        if guard.refresh_schemes() {
+        let mut changed = guard.refresh_schemes();
+        if guard.expire_resume_hold(Instant::now()) && guard.automatic {
+            tracing::info!(
+                "post-resume hold over (session {}) -> re-applying (Automatic mode)",
+                if guard.currently_locked { "still locked" } else { "unlocked" }
+            );
+            apply_desired_scheme(&guard);
+            changed = true;
+        }
+        if changed {
             let ipc_state = guard.to_ipc_state();
             drop(guard);
             broadcaster.publish(ServiceEvent::StateChanged(ipc_state));
@@ -224,9 +237,48 @@ fn build_runtime_state() -> anyhow::Result<RuntimeState> {
         all_schemes,
         currently_locked: false,
         config_path,
+        resume_hold_until: None,
     };
     state.persist();
     Ok(state)
+}
+
+/// At service start (in practice: boot) nobody can have unlocked yet and the scheme left active is
+/// whatever was on at shutdown, often the Locked one if the machine went down locked. In Automatic
+/// mode put the desired scheme (Working, since `currently_locked` starts false) on right away
+/// instead of leaving it to the first lock/unlock event.
+fn apply_at_start(state: &Arc<Mutex<RuntimeState>>) {
+    let guard = state.lock().unwrap();
+    if guard.automatic {
+        tracing::info!("service start -> applying (Automatic mode)");
+        apply_desired_scheme(&guard);
+    }
+}
+
+/// Resume from sleep/hibernate (`PBT_APMRESUMEAUTOMATIC`, then `PBT_APMRESUMESUSPEND` if a person
+/// woke it). The session is usually still locked, so plain lock-state logic would keep the Locked
+/// scheme through the resume, the PIN entry and until 4801 arrives (which can lag the unlock by
+/// most of a minute). Put Working on for `RESUME_WORKING_HOLD_SECS` instead; see that constant.
+fn on_resume(state: &Arc<Mutex<RuntimeState>>, what: &str, broadcaster: &Arc<Broadcaster>) {
+    let ipc_state = {
+        let mut guard = state.lock().unwrap();
+        guard.refresh_schemes();
+        guard.start_resume_hold(
+            Instant::now(),
+            Duration::from_secs(lockwatcher_common::RESUME_WORKING_HOLD_SECS),
+        );
+        if guard.automatic {
+            tracing::info!(
+                "{what} -> applying, Working held for {} s even if locked (Automatic mode)",
+                lockwatcher_common::RESUME_WORKING_HOLD_SECS
+            );
+            apply_desired_scheme(&guard);
+        } else {
+            tracing::info!("{what} -> ignored (Manual mode)");
+        }
+        guard.to_ipc_state()
+    };
+    broadcaster.publish(ServiceEvent::StateChanged(ipc_state));
 }
 
 fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent, broadcaster: &Arc<Broadcaster>) {
@@ -249,6 +301,8 @@ fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent,
         // user deleted since the last check must never be switched to (see `refresh_schemes`).
         guard.refresh_schemes();
         guard.currently_locked = now_locked;
+        // A real lock/unlock says what the person wants now; it ends any post-resume hold.
+        guard.resume_hold_until = None;
 
         if guard.automatic {
             tracing::info!("[{ts}] {description} -> switching (Automatic mode)");
@@ -290,6 +344,8 @@ fn run_service() -> anyhow::Result<()> {
     check_audit_policy(event_source.as_ref());
 
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    // The control handler must return quickly; resume work is done on the main loop.
+    let (power_tx, power_rx) = mpsc::channel::<&'static str>();
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
@@ -297,6 +353,15 @@ fn run_service() -> anyhow::Result<()> {
                 let _ = stop_tx.send(());
                 ServiceControlHandlerResult::NoError
             }
+            ServiceControl::PowerEvent(PowerEventParam::ResumeAutomatic) => {
+                let _ = power_tx.send("resume from sleep (automatic)");
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::PowerEvent(PowerEventParam::ResumeSuspend) => {
+                let _ = power_tx.send("resume from sleep (by user input)");
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::PowerEvent(_) => ServiceControlHandlerResult::NoError,
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             _ => ServiceControlHandlerResult::NotImplemented,
         }
@@ -343,6 +408,7 @@ fn run_service() -> anyhow::Result<()> {
         }
     };
 
+    apply_at_start(&state);
     spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
     spawn_scheme_watcher(Arc::clone(&state), Arc::clone(&broadcaster));
 
@@ -374,13 +440,16 @@ fn run_service() -> anyhow::Result<()> {
 
     set_status(
         WinServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::POWER_EVENT,
         ServiceExitCode::Win32(0),
     );
 
     loop {
         if stop_rx.try_recv().is_ok() {
             break;
+        }
+        while let Ok(what) = power_rx.try_recv() {
+            on_resume(&state, what, &broadcaster);
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(evt) => handle_event(&state, evt, &broadcaster),

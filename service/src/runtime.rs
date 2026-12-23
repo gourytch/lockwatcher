@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use lockwatcher_common::ipc::{SchemeRef, ServiceState};
 use lockwatcher_common::power::{self, PowerScheme};
@@ -52,6 +53,9 @@ pub struct RuntimeState {
     pub all_schemes: Vec<PowerScheme>,
     pub currently_locked: bool,
     pub config_path: std::path::PathBuf,
+    /// While set and in the future, Automatic mode wants the Working scheme even when locked —
+    /// see `lockwatcher_common::RESUME_WORKING_HOLD_SECS`. Runtime only, never persisted.
+    pub resume_hold_until: Option<Instant>,
 }
 
 fn scheme_ref(s: &PowerScheme) -> SchemeRef {
@@ -93,12 +97,38 @@ impl RuntimeState {
 
     /// The scheme that should be active right now, given the current mode and lock state.
     pub fn desired_scheme(&self) -> &PowerScheme {
+        self.desired_scheme_at(Instant::now())
+    }
+
+    /// `desired_scheme` with the clock passed in, so the resume hold can be tested.
+    pub fn desired_scheme_at(&self, now: Instant) -> &PowerScheme {
         if !self.automatic {
             self.pinned.as_ref().unwrap_or(&self.working)
-        } else if self.currently_locked {
+        } else if self.currently_locked && !self.resume_hold_active(now) {
             &self.locked
         } else {
             &self.working
+        }
+    }
+
+    pub fn resume_hold_active(&self, now: Instant) -> bool {
+        self.resume_hold_until.is_some_and(|until| now < until)
+    }
+
+    /// Starts (or extends) the post-resume Working hold.
+    pub fn start_resume_hold(&mut self, now: Instant, hold: Duration) {
+        self.resume_hold_until = Some(now + hold);
+    }
+
+    /// Clears the hold if it has run out; returns true exactly when it did, so the caller knows to
+    /// re-apply the desired scheme (Locked again, if the session is still locked).
+    pub fn expire_resume_hold(&mut self, now: Instant) -> bool {
+        match self.resume_hold_until {
+            Some(until) if now >= until => {
+                self.resume_hold_until = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -228,5 +258,79 @@ pub fn apply_desired_scheme(state: &RuntimeState) {
     match power::set_active_scheme(&scheme.guid) {
         Ok(()) => tracing::info!("switched to power scheme: {}", scheme.name),
         Err(e) => tracing::error!("failed to switch to {}: {e:#}", scheme.name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheme(hex: &str, name: &str) -> PowerScheme {
+        PowerScheme {
+            guid: power::guid_from_string(hex).unwrap(),
+            name: name.to_string(),
+        }
+    }
+
+    fn state(automatic: bool, locked: bool) -> RuntimeState {
+        let working = scheme("381b4222f6944f0f9b6be8f0d7b4b7c0", "Balanced");
+        let saver = scheme("a1841308350247ab8cbc8f36e5f7c6b8", "Power saver");
+        RuntimeState {
+            automatic,
+            working: working.clone(),
+            locked: saver.clone(),
+            pinned: None,
+            all_schemes: vec![working, saver],
+            currently_locked: locked,
+            config_path: std::path::PathBuf::new(),
+            resume_hold_until: None,
+        }
+    }
+
+    const HOLD: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn locked_without_hold_wants_locked_scheme() {
+        let s = state(true, true);
+        assert_eq!(s.desired_scheme_at(Instant::now()).name, "Power saver");
+    }
+
+    #[test]
+    fn resume_hold_wants_working_even_when_locked() {
+        let now = Instant::now();
+        let mut s = state(true, true);
+        s.start_resume_hold(now, HOLD);
+        assert_eq!(s.desired_scheme_at(now).name, "Balanced");
+        assert_eq!(s.desired_scheme_at(now + Duration::from_secs(299)).name, "Balanced");
+    }
+
+    #[test]
+    fn expired_hold_brings_locked_back_once() {
+        let now = Instant::now();
+        let mut s = state(true, true);
+        s.start_resume_hold(now, HOLD);
+        assert!(!s.expire_resume_hold(now + Duration::from_secs(10)));
+        let later = now + HOLD;
+        assert!(s.expire_resume_hold(later));
+        assert!(!s.expire_resume_hold(later), "reports the expiry only once");
+        assert_eq!(s.desired_scheme_at(later).name, "Power saver");
+    }
+
+    #[test]
+    fn hold_does_not_override_manual_pin() {
+        let now = Instant::now();
+        let mut s = state(false, true);
+        s.pinned = Some(s.locked.clone());
+        s.start_resume_hold(now, HOLD);
+        assert_eq!(s.desired_scheme_at(now).name, "Power saver");
+    }
+
+    #[test]
+    fn unlocked_wants_working_regardless_of_hold() {
+        let now = Instant::now();
+        let mut s = state(true, false);
+        assert_eq!(s.desired_scheme_at(now).name, "Balanced");
+        s.start_resume_hold(now, HOLD);
+        assert_eq!(s.desired_scheme_at(now + HOLD).name, "Balanced");
     }
 }

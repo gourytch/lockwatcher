@@ -4,6 +4,36 @@ Work currently being investigated or fixed. See [CLAUDE.md](CLAUDE.md) for the t
 convention this file is part of: an item starts in [TODO.md](TODO.md), moves here when work
 begins, and moves to [DONE.md](DONE.md) once verified fixed.
 
+## Working scheme at boot and on resume, even while locked
+
+Seen on genius 2026-12-20: the session was locked → Power saver (25 % CPU cap, PCIe ASPM at
+maximum savings), then the machine slept (S3). On waking, the resume, the PIN entry and almost a
+minute after the unlock ran under Power saver (4801 arrived 52 s after the unlock), and the screen
+was drawn garbled until Balanced came back. The service had no power-event handling at all, and
+at start it never applied anything, so a machine shut down locked also booted into Power saver.
+The owner's wish: Working at boot and on resume, regardless of the lock.
+
+**Implemented** (branch `resume-working-scheme`):
+- The service accepts `SERVICE_ACCEPT_POWEREVENT`; `PBT_APMRESUMEAUTOMATIC` and
+  `PBT_APMRESUMESUSPEND` (forwarded from the control handler over a channel to the main loop)
+  call `on_resume`: in Automatic mode the Working scheme goes on and a **hold** starts
+  (`RESUME_WORKING_HOLD_SECS` = 300 in `common/src/lib.rs`) during which `desired_scheme` is
+  Working even if locked. Manual mode is left alone.
+- The 10 s scheme watcher ends the hold; if the session is still locked then, Locked goes back
+  on (a machine woken by LAN and left locked does not stay on Working for good). Any 4800-4803
+  event clears the hold at once.
+- At service start (boot), Automatic mode applies the desired scheme (Working, since
+  `currently_locked` starts false) instead of leaving whatever was active at shutdown.
+- Unit tests in `service/src/runtime.rs` for the hold logic (`desired_scheme_at`,
+  `start_resume_hold`, `expire_resume_hold`): hold → Working while locked, expiry once → Locked,
+  Manual pin wins, unlocked unaffected.
+
+**Verified so far**: `cargo test -p lockwatcher-common -p lockwatcher-svc` (13 passed),
+`cargo build --release -p lockwatcher-svc` clean. **Not yet verified**: on real hardware. Needs
+the new `lockwatcher-svc.exe` installed on genius (service stop, replace, start), then: the start
+line in `service.log`; lock → sleep → wake: "resume from sleep … Working held for 300 s" and
+`powercfg /getactivescheme` = Balanced before the PIN; left locked, Power saver back after ~5 min.
+
 ## Live reconciliation when power schemes are added/removed while running
 
 Follow-up to the single-scheme fallback fix (see DONE.md round 13, verified live): the fallback

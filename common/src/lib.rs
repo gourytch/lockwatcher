@@ -25,3 +25,11 @@ pub const BALANCED_NAME_MATCH: &str = "balanced";
 pub const AUTO_LOCKED_PROFILE_NAME: &str = "Power saver (LockWatcher)";
 pub const AUTO_LOCKED_PROFILE_MAX_CPU_PERCENT: u32 = 25;
 pub const AUTO_LOCKED_PROFILE_MONITOR_TIMEOUT_SECS: u32 = 180;
+
+/// After a resume from sleep/hibernate (and at service start, i.e. boot), Automatic mode puts the
+/// Working scheme on even if the session is still locked, so the resume itself, the PIN entry and
+/// the first moments after unlock are not run under the Locked scheme's CPU cap and deep PCIe ASPM
+/// (seen on genius 2026-12-20: slow wake and a garbled screen until the unlock switched schemes).
+/// If the session is still locked when this hold runs out, the Locked scheme comes back. Any
+/// lock/unlock event ends the hold at once.
+pub const RESUME_WORKING_HOLD_SECS: u64 = 300;
