@@ -56,6 +56,10 @@ pub struct RuntimeState {
     /// While set and in the future, Automatic mode wants the Working scheme even when locked —
     /// see `lockwatcher_common::RESUME_WORKING_HOLD_SECS`. Runtime only, never persisted.
     pub resume_hold_until: Option<Instant>,
+    /// Set when the system announces a suspend, cleared by the resume (or an unlock). While set,
+    /// Automatic mode wants Working even when locked, so the machine wakes under it. A flag and not
+    /// a deadline: the clock may run on during sleep, and the resume notice can arrive late.
+    pub suspending: bool,
 }
 
 fn scheme_ref(s: &PowerScheme) -> SchemeRef {
@@ -104,7 +108,7 @@ impl RuntimeState {
     pub fn desired_scheme_at(&self, now: Instant) -> &PowerScheme {
         if !self.automatic {
             self.pinned.as_ref().unwrap_or(&self.working)
-        } else if self.currently_locked && !self.resume_hold_active(now) {
+        } else if self.currently_locked && !self.suspending && !self.resume_hold_active(now) {
             &self.locked
         } else {
             &self.working
@@ -115,9 +119,20 @@ impl RuntimeState {
         self.resume_hold_until.is_some_and(|until| now < until)
     }
 
-    /// Starts (or extends) the post-resume Working hold.
+    /// Starts (or extends) the post-resume Working hold, which takes over from `suspending`.
     pub fn start_resume_hold(&mut self, now: Instant, hold: Duration) {
+        self.suspending = false;
         self.resume_hold_until = Some(now + hold);
+    }
+
+    /// Records a lock/unlock. It says what the person wants now, so it ends any post-resume hold.
+    /// A lock does not end `suspending`: sleeping from the Start menu locks on the way down.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.currently_locked = locked;
+        self.resume_hold_until = None;
+        if !locked {
+            self.suspending = false;
+        }
     }
 
     /// Clears the hold if it has run out; returns true exactly when it did, so the caller knows to
@@ -284,6 +299,7 @@ mod tests {
             currently_locked: locked,
             config_path: std::path::PathBuf::new(),
             resume_hold_until: None,
+            suspending: false,
         }
     }
 
@@ -323,6 +339,51 @@ mod tests {
         s.pinned = Some(s.locked.clone());
         s.start_resume_hold(now, HOLD);
         assert_eq!(s.desired_scheme_at(now).name, "Power saver");
+    }
+
+    #[test]
+    fn suspending_wants_working_however_long_the_sleep() {
+        let now = Instant::now();
+        let mut s = state(true, true);
+        s.suspending = true;
+        let after_sleep = now + Duration::from_secs(12 * 3600);
+        assert!(!s.expire_resume_hold(after_sleep));
+        assert_eq!(s.desired_scheme_at(after_sleep).name, "Balanced");
+    }
+
+    #[test]
+    fn lock_on_the_way_into_sleep_keeps_working() {
+        let mut s = state(true, false);
+        s.suspending = true;
+        s.set_locked(true);
+        assert_eq!(s.desired_scheme_at(Instant::now()).name, "Balanced");
+    }
+
+    #[test]
+    fn resume_hands_suspending_over_to_the_hold() {
+        let now = Instant::now();
+        let mut s = state(true, true);
+        s.suspending = true;
+        s.start_resume_hold(now, HOLD);
+        assert_eq!(s.desired_scheme_at(now).name, "Balanced");
+        assert_eq!(s.desired_scheme_at(now + HOLD).name, "Power saver");
+    }
+
+    #[test]
+    fn unlock_ends_suspending() {
+        let mut s = state(true, true);
+        s.suspending = true;
+        s.set_locked(false);
+        s.set_locked(true);
+        assert_eq!(s.desired_scheme_at(Instant::now()).name, "Power saver");
+    }
+
+    #[test]
+    fn suspending_does_not_override_manual_pin() {
+        let mut s = state(false, true);
+        s.pinned = Some(s.locked.clone());
+        s.suspending = true;
+        assert_eq!(s.desired_scheme_at(Instant::now()).name, "Power saver");
     }
 
     #[test]

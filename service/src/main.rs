@@ -5,7 +5,7 @@ mod pipe_server;
 mod runtime;
 
 use std::ffi::OsString;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use broadcast::Broadcaster;
@@ -238,6 +238,7 @@ fn build_runtime_state() -> anyhow::Result<RuntimeState> {
         currently_locked: false,
         config_path,
         resume_hold_until: None,
+        suspending: false,
     };
     state.persist();
     Ok(state)
@@ -252,6 +253,30 @@ fn apply_at_start(state: &Arc<Mutex<RuntimeState>>) {
     if guard.automatic {
         tracing::info!("service start -> applying (Automatic mode)");
         apply_desired_scheme(&guard);
+    }
+}
+
+/// Suspend announced (`PBT_APMSUSPEND`): put Working on now, so the machine wakes under it. The
+/// resume notice alone is too late: on genius 2026-12-23 it reached us 25 s after the wake.
+/// Windows suspends once the control handler returns, so the handler waits for the switch, but on a
+/// thread and with a limit: it must never hang on a busy state lock.
+fn on_suspend(state: &Arc<Mutex<RuntimeState>>) {
+    let state = Arc::clone(state);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut guard = state.lock().unwrap();
+        guard.suspending = true;
+        if guard.automatic {
+            tracing::info!("going to sleep -> applying Working even if locked (Automatic mode)");
+            apply_desired_scheme(&guard);
+        } else {
+            tracing::info!("going to sleep -> ignored (Manual mode)");
+        }
+        let _ = done_tx.send(());
+    });
+    let wait = Duration::from_millis(lockwatcher_common::SUSPEND_SWITCH_WAIT_MS);
+    if done_rx.recv_timeout(wait).is_err() {
+        tracing::warn!("pre-sleep switch not finished in {} ms, not waiting", wait.as_millis());
     }
 }
 
@@ -300,9 +325,7 @@ fn handle_event(state: &Arc<Mutex<RuntimeState>>, evt: eventwatch::WatcherEvent,
         // Reconcile against the current scheme list right before acting on it — a scheme the
         // user deleted since the last check must never be switched to (see `refresh_schemes`).
         guard.refresh_schemes();
-        guard.currently_locked = now_locked;
-        // A real lock/unlock says what the person wants now; it ends any post-resume hold.
-        guard.resume_hold_until = None;
+        guard.set_locked(now_locked);
 
         if guard.automatic {
             tracing::info!("[{ts}] {description} -> switching (Automatic mode)");
@@ -344,13 +367,22 @@ fn run_service() -> anyhow::Result<()> {
     check_audit_policy(event_source.as_ref());
 
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    // The control handler must return quickly; resume work is done on the main loop.
+    // The control handler must return quickly; resume work is done on the main loop. Suspend is
+    // the exception (see `on_suspend`) and needs the state, which is only built further down.
     let (power_tx, power_rx) = mpsc::channel::<&'static str>();
+    let handler_state: Arc<OnceLock<Arc<Mutex<RuntimeState>>>> = Arc::new(OnceLock::new());
+    let state_for_handler = Arc::clone(&handler_state);
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 let _ = stop_tx.send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
+                if let Some(state) = state_for_handler.get() {
+                    on_suspend(state);
+                }
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::PowerEvent(PowerEventParam::ResumeAutomatic) => {
@@ -408,6 +440,7 @@ fn run_service() -> anyhow::Result<()> {
         }
     };
 
+    let _ = handler_state.set(Arc::clone(&state));
     apply_at_start(&state);
     spawn_pipe_server(Arc::clone(&state), Arc::clone(&broadcaster), log_handle);
     spawn_scheme_watcher(Arc::clone(&state), Arc::clone(&broadcaster));

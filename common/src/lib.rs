@@ -33,3 +33,7 @@ pub const AUTO_LOCKED_PROFILE_MONITOR_TIMEOUT_SECS: u32 = 180;
 /// If the session is still locked when this hold runs out, the Locked scheme comes back. Any
 /// lock/unlock event ends the hold at once.
 pub const RESUME_WORKING_HOLD_SECS: u64 = 300;
+
+/// How long the service control handler waits for the pre-suspend switch to the Working scheme.
+/// Windows holds the suspend until the handler returns, but only for about two seconds.
+pub const SUSPEND_SWITCH_WAIT_MS: u64 = 1500;

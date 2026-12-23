@@ -34,6 +34,17 @@ the new `lockwatcher-svc.exe` installed on genius (service stop, replace, start)
 line in `service.log`; lock → sleep → wake: "resume from sleep … Working held for 300 s" and
 `powercfg /getactivescheme` = Balanced before the PIN; left locked, Power saver back after ~5 min.
 
+**Live on genius 2026-12-23** (lock, sleep, wake): the resume path works but late. Wake 23:15:21,
+the resume notice reached the service 23:15:46, Balanced was on at 23:15:55, so the first ~34 s
+still ran under Power saver. The return to Locked after 300 s was not seen (unlocked earlier).
+
+**So also on suspend**: `PBT_APMSUSPEND` puts Working on before the machine sleeps (`on_suspend`),
+and it wakes under Working whatever the delay. The control handler waits for the switch, up to
+`SUSPEND_SWITCH_WAIT_MS`. The `suspending` flag keeps Working wanted until the resume or an unlock;
+a lock on the way into sleep does not end it. Known gap: a 4800 delivered only after the resume
+still ends the hold and brings Locked back. **Not yet verified** live: "going to sleep" in
+`service.log` before the sleep, then Balanced from the first second after the wake.
+
 ## Live reconciliation when power schemes are added/removed while running
 
 Follow-up to the single-scheme fallback fix (see DONE.md round 13, verified live): the fallback
